@@ -341,144 +341,55 @@ PRIVY_APP_ID=... PRIVY_APP_SECRET=... PRIVY_WALLET_ID=... npx @opensea/tool-sdk 
 
 ## Library API
 
+The snippets in [examples/snippets/](examples/snippets/) are type-checked in CI against the current source, so they track the API. The projects under [examples/](examples/) are complete deployable tools.
+
 ### `defineManifest(manifest)`
 
 Identity function that narrows the manifest type.
 
-```typescript
-import { defineManifest } from "@opensea/tool-sdk"
-
-export const manifest = defineManifest({
-  type: "https://ercs.ethereum.org/ERCS/erc-8257#tool-manifest-v1",
-  name: "my-tool",
-  description: "A useful tool",
-  endpoint: "https://my-tool.vercel.app",
-  inputs: {
-    type: "object",
-    properties: { query: { type: "string" } },
-    required: ["query"],
-  },
-  outputs: {
-    type: "object",
-    properties: { result: { type: "string" } },
-  },
-  creatorAddress: "0x1234567890abcdef1234567890abcdef12345678",
-})
-```
+Example: [examples/snippets/manifest.ts](examples/snippets/manifest.ts).
 
 ### `validateManifest(data)`
 
 Validates unknown data against the ERC-8257 manifest schema. Namespaced extension fields are kept and no defaults are injected, so the result still matches what you serve and hash.
 
-```typescript
-import { validateManifest } from "@opensea/tool-sdk"
-
-const result = validateManifest(jsonData)
-if (result.success) {
-  console.log(result.data.name)
-} else {
-  console.error(result.error.issues)
-}
-```
+Example: [examples/snippets/manifest.ts](examples/snippets/manifest.ts).
 
 ### `findBareExtensionKeys(data)`
 
 Returns top-level fields that are neither in the ERC-8257 schema nor namespaced, such as `paymentHint`. The manifest hash still covers them, but ERC-8257 requires extensions to be namespaced (reverse-DNS like `io.opensea.paymentHint`, or the legacy `x-` prefix) so they cannot collide with future spec fields. Returns an empty array when `data` is not a JSON object.
 
-```typescript
-import { findBareExtensionKeys } from "@opensea/tool-sdk"
-
-const bare = findBareExtensionKeys(jsonData)
-if (bare.length > 0) {
-  console.warn(`Namespace these extension fields: ${bare.join(", ")}`)
-}
-```
+Example: [examples/snippets/manifest.ts](examples/snippets/manifest.ts).
 
 ### `createToolHandler(config)`
 
 Builds a Web `Request`/`Response` handler for your tool. See [Input validation](#input-validation) for what it checks.
 
-```typescript
-import { z } from "zod/v4"
-import { createToolHandler } from "@opensea/tool-sdk"
-import { manifest } from "./manifest.js"
-
-const handler = createToolHandler({
-  manifest,
-  inputSchema: z.object({ query: z.string() }),
-  outputSchema: z.object({ result: z.string() }),
-  gates: [], // optional: predicateGate, x402Gate
-  handler: async (input, ctx) => {
-    return { result: `Hello: ${input.query}` }
-  },
-})
-```
+Example: [examples/snippets/tool-handler.ts](examples/snippets/tool-handler.ts).
 
 ### `createWellKnownHandler(manifest)`
 
 Serves the manifest at `/.well-known/ai-tool/<slug>.json`.
 
-```typescript
-import { createWellKnownHandler } from "@opensea/tool-sdk"
-
-const wellKnown = createWellKnownHandler(manifest)
-// Responds at /.well-known/ai-tool/<derived-slug>.json
-```
+Example: [examples/snippets/manifest.ts](examples/snippets/manifest.ts).
 
 ### `computeManifestHash(manifest)`
 
 Computes the JCS keccak256 hash (RFC 8785 canonicalization, then keccak256). Pass the manifest as served or authored, such as the fetched response body, with every field intact. A schema-stripped or defaulted copy produces a hash that other verifiers will not reproduce.
 
-```typescript
-import { computeManifestHash } from "@opensea/tool-sdk"
-
-const hash = computeManifestHash(manifest)
-// => "0x85f160012d9fd30c7e82bc9d3959c90ec9df3c7d..."
-```
+Example: [examples/snippets/manifest.ts](examples/snippets/manifest.ts).
 
 ### `ToolRegistryClient`
 
 Client for the onchain ToolRegistry contract.
 
-```typescript
-import { ToolRegistryClient } from "@opensea/tool-sdk"
-import { base } from "viem/chains"
-
-const client = new ToolRegistryClient({
-  chain: base,
-  walletClient, // viem WalletClient with account
-})
-
-const { toolId, txHash } = await client.registerTool({
-  metadataURI: "https://example.com/.well-known/ai-tool/my-tool.json",
-  manifest,
-})
-```
+Example: [examples/snippets/registry-client.ts](examples/snippets/registry-client.ts).
 
 ### Framework adapters
 
-Wrap a `createToolHandler` handler for your runtime. `toCloudflareHandler` also passes the Worker's `ctx.waitUntil` to the handler.
+`toVercelHandler` and `toExpressHandler` wrap a `createToolHandler` handler. `toCloudflareHandler` (from `@opensea/tool-sdk/cloudflare`) takes the handler config instead, builds the handler per request, and passes the Worker's `ctx.waitUntil` to it.
 
-```typescript
-// Vercel
-import { toVercelHandler } from "@opensea/tool-sdk"
-
-export default toVercelHandler(handler)
-```
-
-```typescript
-// Cloudflare Workers
-import { toCloudflareHandler } from "@opensea/tool-sdk/cloudflare"
-
-export default toCloudflareHandler(handler)
-```
-
-```typescript
-// Express
-import { toExpressHandler } from "@opensea/tool-sdk"
-
-app.post("/api", toExpressHandler(handler))
-```
+Example: [examples/snippets/framework-adapters.ts](examples/snippets/framework-adapters.ts).
 
 ## Gating
 
@@ -494,28 +405,7 @@ The flow:
 2. The client checks that binding, signs a zero-value `X-Payment`, and retries. An authorization captured by another endpoint cannot be replayed here.
 3. The middleware recovers the caller with `ecrecover` and staticcalls `IToolRegistry.tryHasAccess(toolId, caller, data)`.
 
-```typescript
-import { predicateGate } from "@opensea/tool-sdk"
-
-const gate = predicateGate({
-  toolId: 42n,                          // from the ToolRegistered event
-  operatorAddress: "0xYOUR_OPERATOR",   // included in the audience binding
-  rpcUrl: "https://mainnet.base.org",   // optional
-  // audience: "https://tool.example/api", // only if a proxy rewrites request.url
-})
-
-const handler = createToolHandler({
-  manifest,
-  inputSchema,
-  outputSchema,
-  gates: [gate],
-  handler: async (input, ctx) => {
-    // ctx.callerAddress is set on success
-    // ctx.gates.predicate.granted === true
-    return { result: "access granted" }
-  },
-})
-```
+Example: [examples/snippets/predicate-gate.ts](examples/snippets/predicate-gate.ts).
 
 | Outcome | Status | Body |
 | --- | --- | --- |
@@ -533,41 +423,17 @@ The gate rejects expired authorizations and any `validBefore` more than 1 hour o
 
 #### Predicate plus payment (`paidPredicateGate`)
 
-For tools that need both predicate access and an x402 payment, `paidPredicateGate` settles identity and payment in one 402 round trip (2 requests instead of 3):
+For tools that need both predicate access and an x402 payment, `paidPredicateGate` settles identity and payment in one 402 round trip (2 requests instead of 3).
 
-```typescript
-import { paidPredicateGate } from "@opensea/tool-sdk"
-import { mainnet } from "viem/chains"
-
-gates: [
-  paidPredicateGate({
-    toolId: 1n,
-    operatorAddress: "0xYOUR_WALLET",
-    amountUsdc: "0.05",
-    chain: mainnet,
-    rpcUrl: "https://ethereum-rpc.publicnode.com",
-  }),
-]
-```
+Example: [examples/snippets/predicate-gate.ts](examples/snippets/predicate-gate.ts).
 
 The 402 challenge advertises the real price. The caller's `X-Payment` signature proves identity (`from`) and authorizes the payment at once. The gate checks the predicate before settling, so a denied caller pays nothing.
 
 #### Delegated agent access (delegate.xyz)
 
-An agent can call a predicate-gated tool for an NFT holder without the holder's key. The holder delegates to the agent at [delegate.xyz](https://delegate.xyz) (one onchain transaction, revocable), and the agent sends the holder's address:
+An agent can call a predicate-gated tool for an NFT holder without the holder's key. The holder delegates to the agent at [delegate.xyz](https://delegate.xyz) (one onchain transaction, revocable), and the agent sends the holder's address.
 
-```typescript
-import { eip3009AuthenticatedFetch } from "@opensea/tool-sdk"
-
-const response = await eip3009AuthenticatedFetch(toolUrl, {
-  method: "POST",
-  headers: {
-    "X-Delegate-For": holderAddress,      // holder who delegated
-  },
-  account: agentAccount,
-  body: JSON.stringify({ query: "hello" }),
-})
-```
+Example: [examples/snippets/delegated-access.ts](examples/snippets/delegated-access.ts).
 
 With `X-Delegate-For` set, the middleware:
 
@@ -588,19 +454,7 @@ With `X-Delegate-For` set, the middleware:
 
 `checkToolAccess` runs the same staticcall as `predicateGate` without authentication, so a client can gate UI before invoking.
 
-```typescript
-import { checkToolAccess } from "@opensea/tool-sdk"
-
-const { ok, granted } = await checkToolAccess({
-  toolId: 42n,
-  account: "0xabc...",
-  rpcUrl: "https://mainnet.base.org", // optional
-})
-
-if (ok && granted) {
-  // enable "Use Tool" affordance
-}
-```
+Example: [examples/snippets/access-preview.ts](examples/snippets/access-preview.ts).
 
 `ok === false` means the predicate misbehaved and the answer is unknown. Treat it as a transient failure, not a denial.
 
@@ -619,58 +473,11 @@ Both gates return a spec-compliant 402 with `accepts: [PaymentRequirements]` whe
 
 #### PayAI
 
-```typescript
-import {
-  createToolHandler,
-  defineManifest,
-  payaiX402Gate,
-  x402UsdcPricing,
-} from "@opensea/tool-sdk"
-
-const gate = payaiX402Gate({
-  recipient: "0xYourPayoutAddress",
-  amountUsdc: "0.01", // decimal string; "10000" (base units) also accepted
-})
-
-export const manifest = defineManifest({
-  // ...
-  pricing: x402UsdcPricing({
-    recipient: "0xYourPayoutAddress",
-    amountUsdc: "0.01",
-  }),
-})
-
-const handler = createToolHandler({
-  manifest,
-  inputSchema,
-  outputSchema,
-  gates: [gate],
-  handler: async (input, ctx) => {
-    // ctx.gates.x402.paid === true
-    return { /* ... */ }
-  },
-})
-```
+Example: [examples/snippets/x402-hosted-gate.ts](examples/snippets/x402-hosted-gate.ts).
 
 #### CDP
 
-```typescript
-import { cdpX402Gate, x402UsdcPricing } from "@opensea/tool-sdk"
-import { generateCdpJwt } from "./your-cdp-auth.js" // your code, today
-
-const gate = cdpX402Gate({
-  recipient: "0xYourPayoutAddress",
-  amountUsdc: "0.01",
-  createAuthHeaders: async () => ({
-    Authorization: `Bearer ${await generateCdpJwt({
-      apiKeyId: process.env.CDP_API_KEY_ID!,
-      apiKeySecret: process.env.CDP_API_KEY_SECRET!,
-      method: "POST",
-      path: "/platform/v2/x402/verify",
-    })}`,
-  }),
-})
-```
+Example: [examples/snippets/x402-hosted-gate.ts](examples/snippets/x402-hosted-gate.ts).
 
 Without `createAuthHeaders`, CDP rejects every verify call with 401 or 403 and the gate returns 502.
 
@@ -691,23 +498,7 @@ When `/settle` fails, the SDK logs `[tool-sdk] gate.settle failed:` with `consol
 
 `x402Gate` takes a `verifyPayment` callback, for running your own facilitator or verifying payments without an HTTP round trip.
 
-```typescript
-import { x402Gate } from "@opensea/tool-sdk"
-
-const gate = x402Gate({
-  pricing: [
-    {
-      amount: "20000",
-      asset: "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-      recipient: "eip155:8453:0xYourAddress",
-      protocol: "x402",
-    },
-  ],
-  verifyPayment: async (proof) => {
-    return validateX402ProofYourself(proof)
-  },
-})
-```
+Example: [examples/snippets/x402-custom-gate.ts](examples/snippets/x402-custom-gate.ts).
 
 Without `verifyPayment`, every request that carries `X-Payment` gets a 501. Use `payaiX402Gate` or `cdpX402Gate` unless you have a reason to run your own facilitator.
 
@@ -717,30 +508,9 @@ Helpers for callers of x402-gated tools.
 
 #### `signX402Payment`
 
-Signs a USDC `TransferWithAuthorization` and returns the base64 `X-Payment` header value. The viem `Account` must support `signTypedData` (for example `privateKeyToAccount`).
+Signs a USDC `TransferWithAuthorization` and returns the base64 `X-Payment` header value. Pass it as `signer`: a viem `Account` that supports `signTypedData` (for example `privateKeyToAccount`), or a `WalletAdapter`.
 
-```typescript
-import { signX402Payment } from "@opensea/tool-sdk"
-import { privateKeyToAccount } from "viem/accounts"
-
-const account = privateKeyToAccount("0x...")
-const xPayment = await signX402Payment({
-  account,
-  paymentRequirements: {
-    scheme: "exact",
-    network: "base",
-    maxAmountRequired: "10000",
-    payTo: "0xRecipient",
-    asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-  },
-})
-
-const res = await fetch(toolUrl, {
-  method: "POST",
-  headers: { "Content-Type": "application/json", "X-Payment": xPayment },
-  body: JSON.stringify(payload),
-})
-```
+Example: [examples/snippets/x402-client.ts](examples/snippets/x402-client.ts).
 
 #### `paidFetch`
 
@@ -748,24 +518,7 @@ A `fetch` wrapper that handles 402, signs, and replays. Non-402 responses pass t
 
 `paidFetch` takes the recipient, token, and amount from the server's 402, so constrain what it will sign with `maxAmount`, `allowedRecipients`, and `allowedAssets`. By default it requires the network's known USDC contract as the asset and rejects a `payTo` that is the zero address or a known burn address.
 
-```typescript
-import { paidFetch, USDC_BASE_ADDRESS } from "@opensea/tool-sdk"
-import { privateKeyToAccount } from "viem/accounts"
-
-const account = privateKeyToAccount("0x...")
-const res = await paidFetch("https://tool.example.com/api", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ query: "what is this NFT worth?" }),
-  signer: account,
-  // Optional safety caps:
-  maxAmount: "100000",                          // reject if server asks for more than 0.10 USDC
-  allowedRecipients: ["0xYourTrustedPayee"],    // reject unknown payTo addresses
-  allowedAssets: [USDC_BASE_ADDRESS],           // defaults to the known USDC contract per network
-  idempotencyKey: orderId,                      // a retry with the same key settles at most once
-})
-const data = await res.json()
-```
+Example: [examples/snippets/x402-client.ts](examples/snippets/x402-client.ts).
 
 Without `idempotencyKey`, each call signs a fresh EIP-3009 nonce, so retrying after a lost response or a crash can pay twice. With a key, the nonce is derived from it (`idempotencyNonce(key)`), and the token settles a given nonce at most once per payer. Nonces are per token contract per chain, so a key requires `allowedAssets` to be exactly one USDC contract (`USDC_BASE_ADDRESS` or `USDC_BASE_SEPOLIA_ADDRESS`), and `paidFetch` refuses challenges on any other network. Use one key per logical purchase, such as a UUID stored with the order. `paidAuthenticatedFetch` takes the same option. To let a deduplicating seller return the original result, also send your own `Idempotency-Key` header.
 
@@ -781,28 +534,9 @@ The SDK can report each invocation to OpenSea (`POST /api/v2/tools/usage`). The 
 export OPENSEA_API_KEY="your-api-key"
 ```
 
-2. Add `usageReporting` to the handler config. Free (EIP-3009) and paid (x402) calls are both reported:
+2. Add `usageReporting` to the handler config. Free (EIP-3009) and paid (x402) calls are both reported.
 
-```typescript
-import { createToolHandler } from "@opensea/tool-sdk"
-
-const handler = createToolHandler({
-  manifest,
-  inputSchema,
-  outputSchema,
-  gates: [/* x402 paywall and/or predicateGate */],
-  handler: async (input, ctx) => {
-    // your tool logic
-  },
-  usageReporting: {
-    chainId: 8453,                // chain for the EIP-712 USDC domain / x402 fallback
-    toolChainId: 8453,            // ERC-8257: chain where the tool is registered
-    toolRegistryAddress: "0x...", // ERC-8257: registry contract
-    toolOnchainId: 42,            // ERC-8257: tool ID in the registry
-    apiKey: process.env.OPENSEA_API_KEY!,
-  },
-})
-```
+Example: [examples/snippets/usage-reporting.ts](examples/snippets/usage-reporting.ts).
 
 The `apiKey` authenticates you, the operator, as the reporter. The caller is identified from data they already sent, so no caller wallet or `walletClient` is involved.
 
@@ -829,46 +563,9 @@ The report runs last, after the output is computed and gates have settled. When 
 
 To report from outside the handler, such as a separate pipeline, call the reporters directly.
 
-The EIP-3009 reporter forwards an authorization your auth layer already verified, passed as `callerAuthorization` on the `InvocationEvent`:
+`createEip3009UsageReporter` forwards an authorization your auth layer already verified, passed as `callerAuthorization` on the `InvocationEvent`. `createX402UsageReporter` sends the settlement tx hash and needs no signing.
 
-```typescript
-import { createEip3009UsageReporter } from "@opensea/tool-sdk"
-
-const reportUsage = createEip3009UsageReporter({
-  chainId: 8453,
-  toolChainId: 8453,
-  toolRegistryAddress: "0x...",
-  toolOnchainId: 42,
-  apiKey: process.env.OPENSEA_API_KEY!,
-})
-
-await reportUsage({
-  paid: false,
-  latencyMs: 123,
-  timestamp: Date.now(),
-  callerAuthorization, // the caller's verified zero-value authorization
-})
-```
-
-The x402 reporter sends the settlement tx hash and needs no signing:
-
-```typescript
-import { createX402UsageReporter } from "@opensea/tool-sdk"
-
-const reportX402Usage = createX402UsageReporter({
-  toolChainId: 8453,
-  toolRegistryAddress: "0x...",
-  toolOnchainId: 42,
-  apiKey: process.env.OPENSEA_API_KEY!,
-})
-
-await reportX402Usage({
-  callerAddress: "0x...",
-  txHash: "0x...",
-  chainId: 8453,
-  latencyMs: 200,
-})
-```
+Example: [examples/snippets/usage-reporting.ts](examples/snippets/usage-reporting.ts).
 
 ## Security considerations
 

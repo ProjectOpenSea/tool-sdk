@@ -3,7 +3,12 @@
   "compilerOptions": {
     "rootDir": ".",
     "noEmit": true,
-    "types": ["vitest/globals"]
+    "types": ["vitest/globals"],
+    "paths": {
+      "@opensea/tool-sdk": ["./src/index.ts"],
+      "@opensea/tool-sdk/cloudflare": ["./src/lib/adapters/cloudflare.ts"],
+      "@opensea/tool-sdk/testing": ["./src/testing/index.ts"]
+    }
   },
-  "include": ["./src/**/*", "test"]
+  "include": ["./src/**/*", "test", "examples/snippets"]
 }
