@@ -1,5 +1,17 @@
 # @opensea/tool-sdk
 
+## 0.35.0
+
+### Minor Changes
+
+- d105ae1: Raise `engines.node` from `>=18.0.0` to `>=22.0.0`. Node 18 and 20 are past end of life, and Node 22 is the oldest supported LTS line. This is a minor release because a project that enforces `engines` (`engine-strict`) on Node 18 or 20 no longer installs it.
+
+### Patch Changes
+
+- Updated dependencies [d105ae1]
+- Updated dependencies [88c1ee2]
+  - @opensea/wallet-adapters@2.1.0
+
 ## 0.34.1
 
 ### Patch Changes
