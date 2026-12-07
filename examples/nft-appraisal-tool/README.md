@@ -152,7 +152,7 @@ cp .env.local.example .env.local
 # RECIPIENT_ADDRESS. Optional: HOLDER_TOOL_ID for the /api/holder
 # route, BASE_RPC_URL to override the Base mainnet RPC.
 
-pnpm install --ignore-workspace
+pnpm install --frozen-lockfile
 pnpm run type-check         # tsc --noEmit
 
 # Confirm the x402 gate fires locally (no live calls, no API keys needed):

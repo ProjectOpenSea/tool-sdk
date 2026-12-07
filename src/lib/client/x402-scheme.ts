@@ -9,6 +9,7 @@ import type {
 } from "@x402/core/types"
 import type { Account } from "viem"
 import { toHex } from "viem"
+import { usdcEip712Domain } from "../usage/eip3009-auth.js"
 import { parseBaseUnitAmount, resolveNetwork } from "./x402-challenge.js"
 import type { PaymentRequirements } from "./x402-payment.js"
 
@@ -181,10 +182,12 @@ export async function signEip3009Authorization(
   } as const
 
   const domain = {
-    name: canonicalAsset
-      ? "USD Coin"
-      : ((reqs.extra?.name as string) ?? "USD Coin"),
-    version: canonicalAsset ? "2" : ((reqs.extra?.version as string) ?? "2"),
+    ...(canonicalAsset
+      ? usdcEip712Domain(chainId)
+      : {
+          name: (reqs.extra?.name as string) ?? "USD Coin",
+          version: (reqs.extra?.version as string) ?? "2",
+        }),
     chainId,
     verifyingContract: reqs.asset as `0x${string}`,
   }

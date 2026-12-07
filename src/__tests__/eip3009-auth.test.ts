@@ -1,7 +1,15 @@
+import { hashDomain } from "viem"
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import {
+  USDC_BASE_ADDRESS,
+  USDC_BASE_SEPOLIA_ADDRESS,
+} from "../lib/middleware/x402-facilitators.js"
 import { derivePredicateGateRecipient } from "../lib/predicate-gate-audience.js"
-import { signZeroValueAuthorization } from "../lib/usage/eip3009-auth.js"
+import {
+  signZeroValueAuthorization,
+  usdcEip712Domain,
+} from "../lib/usage/eip3009-auth.js"
 
 vi.mock("viem", async importOriginal => {
   const actual = (await importOriginal()) as Record<string, unknown>
@@ -159,6 +167,71 @@ describe("signZeroValueAuthorization", () => {
     })
 
     expect(result1.nonce).not.toBe(result2.nonce)
+  })
+})
+
+// DOMAIN_SEPARATOR() read from each token with eth_call on 2026-12-07.
+const ONCHAIN_USDC_DOMAIN_SEPARATORS = [
+  {
+    chainId: 8453,
+    token: USDC_BASE_ADDRESS,
+    separator:
+      "0x02fa7265e7c5d81118673727957699e4d68f74cd74b7db77da710fe8a2c7834f",
+  },
+  {
+    chainId: 84532,
+    token: USDC_BASE_SEPOLIA_ADDRESS,
+    separator:
+      "0x71f17a3b2ff373b803d70a5a07c046c1a2bc8e89c09ef722fcb047abe94c9818",
+  },
+] as const
+
+describe("usdcEip712Domain", () => {
+  it.each(
+    ONCHAIN_USDC_DOMAIN_SEPARATORS,
+  )("matches the onchain DOMAIN_SEPARATOR of USDC on chain $chainId", ({
+    chainId,
+    token,
+    separator,
+  }) => {
+    const separatorFromSdkDomain = hashDomain({
+      domain: {
+        ...usdcEip712Domain(chainId),
+        chainId,
+        verifyingContract: token,
+      },
+      types: {
+        EIP712Domain: [
+          { name: "name", type: "string" },
+          { name: "version", type: "string" },
+          { name: "chainId", type: "uint256" },
+          { name: "verifyingContract", type: "address" },
+        ],
+      },
+    })
+    expect(separatorFromSdkDomain).toBe(separator)
+  })
+
+  it("signs a Base Sepolia zero-value authorization with the USDC domain name", async () => {
+    const client = mockWalletClient()
+    const signSpy = (
+      client as unknown as { signTypedData: ReturnType<typeof vi.fn> }
+    ).signTypedData
+
+    await signZeroValueAuthorization({
+      walletClient: client,
+      from: "0xabcdefabcdef1234567890abcdefabcdef12345678",
+      to: "0x0000000000000000000000000000000000000000",
+      chainId: 84532,
+      tokenAddress: USDC_BASE_SEPOLIA_ADDRESS,
+    })
+
+    expect(signSpy.mock.calls[0]![0].domain).toEqual({
+      name: "USDC",
+      version: "2",
+      chainId: 84532,
+      verifyingContract: USDC_BASE_SEPOLIA_ADDRESS,
+    })
   })
 })
 

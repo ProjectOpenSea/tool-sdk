@@ -1,5 +1,12 @@
 # @opensea/tool-sdk
 
+## 0.35.1
+
+### Patch Changes
+
+- 5651b44: Update the standalone examples to pnpm 12.26.0 without changing their project dependencies or allowing additional build scripts. Keep viem types compatible between development builds of the SDKs and wallet adapters.
+- 7b484a6: Sign and verify Base Sepolia USDC authorizations with the token's real EIP-712 domain name, "USDC". The SDK used "USD Coin" on every network, which only matches Base mainnet, so every x402 payment signed for Base Sepolia failed `transferWithAuthorization` onchain. The client signer, the zero-value identity signer, the predicate gate's signature check, and the 402 challenges from `predicateGate`, `paidPredicateGate` and the hosted x402 gates now use the per-network name. Base mainnet is unchanged. On Base Sepolia, update the client and the gate together: an older client still signs with "USD Coin", and an upgraded predicate gate rejects that signature.
+
 ## 0.35.0
 
 ### Minor Changes

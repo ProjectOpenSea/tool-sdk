@@ -1,0 +1,7 @@
+packages: []
+
+overrides:
+  postcss: 8.4.49
+
+allowBuilds:
+  esbuild: false

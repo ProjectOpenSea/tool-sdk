@@ -11,6 +11,26 @@ export const NETWORK_USDC: Record<number, `0x${string}`> = {
   43114: "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e",
 }
 
+const USDC_EIP712_DOMAIN = { name: "USD Coin", version: "2" } as const
+
+// Circle's Base Sepolia USDC reports name() "USDC"; every other USDC this SDK
+// targets reports "USD Coin". The name is part of the EIP-712 domain, so a
+// signature made with the wrong one fails `transferWithAuthorization`.
+const USDC_EIP712_DOMAIN_BY_CHAIN: Record<
+  number,
+  { name: string; version: string }
+> = {
+  84532: { name: "USDC", version: "2" },
+}
+
+/** EIP-712 domain name and version of the canonical USDC on `chainId`. */
+export function usdcEip712Domain(chainId: number): {
+  name: string
+  version: string
+} {
+  return USDC_EIP712_DOMAIN_BY_CHAIN[chainId] ?? USDC_EIP712_DOMAIN
+}
+
 const AUTH_TTL_SECONDS = 5 * 60 // 5 minutes
 const VALID_AFTER_OFFSET_SECONDS = 60 // valid_after = now - 60s
 
@@ -81,8 +101,7 @@ export async function signZeroValueAuthorization(
   const signature = await walletClient.signTypedData({
     account: account as Account,
     domain: {
-      name: "USD Coin",
-      version: "2",
+      ...usdcEip712Domain(chainId),
       chainId,
       verifyingContract: tokenAddress,
     },

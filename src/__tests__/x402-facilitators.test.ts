@@ -9,6 +9,7 @@ import {
   PAYAI_X402_FACILITATOR_URL,
   payaiX402Gate,
   USDC_BASE_ADDRESS,
+  USDC_BASE_SEPOLIA_ADDRESS,
   x402UsdcPricing,
 } from "../lib/middleware/x402-facilitators.js"
 
@@ -64,6 +65,22 @@ describe("payaiX402Gate — 402 challenge", () => {
     expect(reqs.mimeType).toBe("application/json")
     expect(reqs.maxTimeoutSeconds).toBe(60)
     expect(reqs.extra).toEqual({ name: "USD Coin", version: "2" })
+  })
+
+  it("advertises the USDC domain name of Base Sepolia's token", async () => {
+    const gate = payaiX402Gate({
+      recipient: RECIPIENT,
+      amountUsdc: "0.01",
+      network: "base-sepolia",
+    })
+    const request = new Request("https://tool.example.com/api/appraise", {
+      method: "POST",
+    })
+    const response = await gate.check(request, { gates: {} })
+    expect(response?.status).toBe(402)
+    const reqs = (await response!.json()).accepts[0]
+    expect(reqs.asset).toBe(USDC_BASE_SEPOLIA_ADDRESS)
+    expect(reqs.extra).toEqual({ name: "USDC", version: "2" })
   })
 })
 

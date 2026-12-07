@@ -21,7 +21,10 @@ import { IDelegateRegistryABI } from "../onchain/abis.js"
 import { DELEGATE_REGISTRY } from "../onchain/chains.js"
 import { ToolRegistryClient } from "../onchain/registry.js"
 import { derivePredicateGateRecipient } from "../predicate-gate-audience.js"
-import type { ZeroValueAuthorization } from "../usage/eip3009-auth.js"
+import {
+  usdcEip712Domain,
+  type ZeroValueAuthorization,
+} from "../usage/eip3009-auth.js"
 
 const NETWORK_USDC: Record<number, `0x${string}`> = {
   8453: USDC_BASE_ADDRESS as `0x${string}`,
@@ -552,8 +555,7 @@ async function verifyXPaymentAuth(
   try {
     recoveredAddress = await recoverTypedDataAddress({
       domain: {
-        name: "USD Coin",
-        version: "2",
+        ...usdcEip712Domain(chainId),
         chainId,
         verifyingContract: tokenAddress,
       },
@@ -645,8 +647,7 @@ function buildPredicateChallengeResponse(
           payTo: recipientAddress,
           asset,
           extra: {
-            name: "USD Coin",
-            version: "2",
+            ...usdcEip712Domain(chainId),
             predicateGate: {
               toolId: toolId.toString(),
               operatorAddress: configuredOperatorAddress,
@@ -883,7 +884,7 @@ export function paidPredicateGate(
         payTo: config.operatorAddress,
         maxTimeoutSeconds,
         asset,
-        extra: { name: "USD Coin", version: "2" },
+        extra: usdcEip712Domain(identityChainId),
       }
 
       const paymentHeader = request.headers.get("X-Payment")

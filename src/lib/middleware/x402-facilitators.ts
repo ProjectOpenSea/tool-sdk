@@ -1,6 +1,7 @@
 import type { GateMiddleware, ToolContext } from "../../types.js"
 import type { EnvResolver } from "../manifest/index.js"
 import type { PricingEntry } from "../manifest/types.js"
+import { usdcEip712Domain } from "../usage/eip3009-auth.js"
 
 export const PAYAI_X402_FACILITATOR_URL = "https://facilitator.payai.network"
 
@@ -295,7 +296,7 @@ function hostedX402Gate(
         payTo: config.recipient,
         maxTimeoutSeconds,
         asset,
-        extra: { name: "USD Coin", version: "2" },
+        extra: usdcEip712Domain(NETWORK_CHAIN_IDS[network]),
       }
 
       const paymentHeader = request.headers.get("X-Payment")

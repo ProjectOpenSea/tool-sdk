@@ -582,6 +582,7 @@ describe("paidPredicateGate", () => {
     const body = await response?.json()
     expect(body.accepts[0].network).toBe("base-sepolia")
     expect(body.accepts[0].maxAmountRequired).toBe("500000")
+    expect(body.accepts[0].extra).toEqual({ name: "USDC", version: "2" })
   })
 
   it("converts decimal amountUsdc to base units correctly", async () => {

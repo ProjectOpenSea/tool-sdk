@@ -127,7 +127,7 @@ cp .env.local.example .env.local
 # RECIPIENT_ADDRESS, SUBSCRIPTION_COLLECTION. SUBSCRIBER_TOOL_ID is
 # required by the /api/subscriber route once you've registered.
 
-pnpm install --ignore-workspace
+pnpm install --frozen-lockfile
 pnpm run type-check         # tsc --noEmit
 pnpm run test               # vitest
 

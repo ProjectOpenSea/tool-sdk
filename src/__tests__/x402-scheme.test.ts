@@ -1,4 +1,5 @@
 import type { SvmWalletAdapter, WalletAdapter } from "@opensea/wallet-adapters"
+import { recoverTypedDataAddress } from "viem"
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { describe, expect, it } from "vitest"
 import {
@@ -11,6 +12,7 @@ import {
   toX402PaymentRequired,
   UptoEip3009Scheme,
 } from "../lib/client/x402-scheme.js"
+import { USDC_BASE_SEPOLIA_ADDRESS } from "../lib/middleware/x402-facilitators.js"
 
 const signer = privateKeyToAccount(generatePrivateKey())
 
@@ -241,6 +243,50 @@ describe("signEip3009Authorization", () => {
       version: "2",
       chainId: 8453,
     })
+  })
+
+  it("signs Base Sepolia USDC with the token's onchain domain name, ignoring a stale extra", async () => {
+    const { signature, authorization } = await signEip3009Authorization(
+      signer,
+      {
+        network: "base-sepolia",
+        payTo: baseRequirements.payTo,
+        asset: USDC_BASE_SEPOLIA_ADDRESS,
+        amount: "10000",
+        extra: { name: "USD Coin", version: "2" },
+      },
+    )
+
+    const recovered = await recoverTypedDataAddress({
+      domain: {
+        name: "USDC",
+        version: "2",
+        chainId: 84532,
+        verifyingContract: USDC_BASE_SEPOLIA_ADDRESS,
+      },
+      types: {
+        TransferWithAuthorization: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "validAfter", type: "uint256" },
+          { name: "validBefore", type: "uint256" },
+          { name: "nonce", type: "bytes32" },
+        ],
+      },
+      primaryType: "TransferWithAuthorization",
+      message: {
+        from: authorization.from as `0x${string}`,
+        to: authorization.to as `0x${string}`,
+        value: BigInt(authorization.value!),
+        validAfter: BigInt(authorization.validAfter!),
+        validBefore: BigInt(authorization.validBefore!),
+        nonce: authorization.nonce as `0x${string}`,
+      },
+      signature: signature as `0x${string}`,
+    })
+
+    expect(recovered).toBe(signer.address)
   })
 
   it("keeps server-provided domain overrides for non-canonical assets", async () => {

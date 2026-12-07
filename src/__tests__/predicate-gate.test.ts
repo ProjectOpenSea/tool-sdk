@@ -246,6 +246,35 @@ describe("predicateGate", () => {
     expect(body.accepts[0].asset).toBe(
       "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
     )
+    expect(body.accepts[0].extra.name).toBe("USDC")
+    expect(body.accepts[0].extra.version).toBe("2")
+  })
+
+  it("X-Payment: verifies a Base Sepolia authorization against the USDC domain name", async () => {
+    const { baseSepolia } = await import("viem/chains")
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+      chain: baseSepolia,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+    const request = new Request("https://example.com/api", {
+      method: "POST",
+      headers: { "X-Payment": makeXPaymentHeader({}, "base-sepolia") },
+    })
+
+    const response = await gate.check(request, ctx)
+
+    expect(response).toBeNull()
+    expect(mockRecoverTypedDataAddress.mock.calls[0]![0].domain).toEqual({
+      name: "USDC",
+      version: "2",
+      chainId: 84532,
+      verifyingContract: "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+    })
   })
 
   it("passes and sets ctx.callerAddress when tryHasAccess returns (true, true)", async () => {
