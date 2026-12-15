@@ -1,5 +1,12 @@
 # @opensea/tool-sdk
 
+## 0.36.0
+
+### Minor Changes
+
+- 7454826: Follow only same-origin redirects in `eip3009AuthenticatedFetch` on both the initial request and the signed zero-value retry, and send the retry to the final URL, so a cross-origin redirect can no longer forward the caller's request body or headers, or the zero-value `X-Payment` authorization, to another origin. Breaking for endpoints that redirect identity-authenticated calls to another origin (including same-host `http:` → `https:` upgrades): those calls now fail closed — use the final URL. The `redirect` init option is ignored in this flow.
+- babb114: Follow only same-origin redirects in the paid x402 flows (`paidFetch`, `paidAuthenticatedFetch`, and the `pay` CLI) and send the signed retry to the final URL, so a cross-origin redirect can no longer forward the request body or a signed EIP-3009 payment authorization to another origin. Breaking for endpoints that redirect paid calls to another origin (including same-host `http:` → `https:` upgrades): those calls now fail closed — use the final URL. The `redirect` init option is ignored in paid flows.
+
 ## 0.35.1
 
 ### Patch Changes

@@ -21,7 +21,7 @@ pnpm run type-check
 
 ## Rules
 
-1. **ABI ↔ Solidity interface sync**. Every function/event in `packages/tool-registry/src/interfaces/*.sol` must have a matching entry in `src/lib/onchain/abis.ts`. CI enforces this with `packages/tool-registry/scripts/check-abi-sync.sh` (run `forge build` in tool-registry first).
+1. **ABI ↔ Solidity interface sync**. Keep `IToolRegistryABI` and `IAccessPredicateABI` in `src/lib/onchain/abis.ts` aligned with their Solidity interfaces. CI checks `IToolRegistryABI` with `packages/tool-registry/scripts/check-abi-sync.sh` (run `forge build` in tool-registry first); check `IAccessPredicateABI` separately.
 2. **Address & chain sync**. Deployed addresses and supported chains in `src/lib/onchain/chains.ts` must match `packages/tool-registry/README.md`. Update the `skill/` copies in the same PR.
 3. **Skill sync**. `packages/tool-sdk/skill/` and `packages/skill/opensea-tool-sdk/` are identical copies. CI enforces this with `scripts/check-skill-sync.sh`. Update both when contract addresses, interface IDs (`IRequirementTypes.sol` selectors), predicates, or CLI commands change.
 4. **Predicate CLI defaults**. CLI commands targeting predicates resolve the canonical address from `chains.ts` by default; trait and ERC20 commands also accept `--predicate-address` as an optional override.

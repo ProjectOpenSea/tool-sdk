@@ -4,6 +4,7 @@ import type {
   SignZeroValueAuthorizationParams,
   ZeroValueAuthorization,
 } from "../usage/eip3009-auth.js"
+import { fetchSameOrigin } from "./same-origin-fetch.js"
 import { resolveNetwork } from "./x402-challenge.js"
 import {
   type PaymentRequirements,
@@ -41,8 +42,10 @@ export function createEip3009AuthHeader(
  * signs an `X-Payment` header (zero-value EIP-3009 `TransferWithAuthorization`)
  * using the advertised `payTo` and retries once. Before signing a zero-value
  * challenge, it verifies that `payTo` binds the final endpoint URL to the
- * advertised tool ID and operator. Same-origin redirects are allowed;
- * cross-origin redirects fail before signing.
+ * advertised tool ID and operator. Same-origin redirects are followed; a
+ * cross-origin redirect is refused before any byte — the caller's body and
+ * headers on the initial request, the zero-value `X-Payment` header on the
+ * retry — is sent to another origin.
  *
  * This is an identity-only flow: the signed authorization always has
  * `value: 0`, so no USDC can move. If the challenge requests a non-zero
@@ -61,14 +64,11 @@ export async function eip3009AuthenticatedFetch(
 ): Promise<Response> {
   const { account, allowedRecipients, ...fetchOptions } = options
 
-  const baseHeaders = Object.fromEntries(
-    new Headers(fetchOptions.headers).entries(),
-  )
-
-  const res = await fetch(url, {
-    ...fetchOptions,
-    headers: baseHeaders,
-  })
+  // Same-origin redirects only (see fetchSameOrigin): a cross-origin
+  // 307/308 would forward this call's body and headers to another origin.
+  const current = await fetchSameOrigin(url, fetchOptions)
+  const baseHeaders = current.init.headers
+  const res = current.response
 
   if (res.status === 402) {
     const requirements = await extractPaymentRequirements(res)
@@ -99,7 +99,7 @@ export async function eip3009AuthenticatedFetch(
           "eip3009: predicate gate challenge is missing a valid audience binding",
         )
       }
-      const challengeAudience = resolveChallengeAudience(url, res)
+      const challengeAudience = resolveChallengeAudience(url, current.url)
       const expectedRecipient = derivePredicateGateRecipient({
         audience: challengeAudience,
         toolId: binding.toolId,
@@ -128,13 +128,16 @@ export async function eip3009AuthenticatedFetch(
         signer: account,
         paymentRequirements: { ...requirements, maxAmountRequired: "0" },
       })
-      return fetch(challengeAudience, {
-        ...fetchOptions,
+      // Replay against the final URL the challenge came from so the signed
+      // header cannot be bounced to another origin by a redirect.
+      const retry = await fetchSameOrigin(current.url, {
+        ...current.init,
         headers: {
           ...baseHeaders,
           "X-Payment": xPayment,
         },
       })
+      return retry.response
     }
   }
 
@@ -169,12 +172,22 @@ function parsePredicateGateBinding(extra: PaymentRequirements["extra"]): {
   }
 }
 
-function resolveChallengeAudience(url: string, res: Response): string {
-  const requested =
+/**
+ * Defense in depth on top of `fetchSameOrigin`, which already refuses
+ * cross-origin redirects: re-verify that the URL the challenge came from
+ * never left the caller's chosen origin before anything is signed, and use
+ * that URL as the signing audience.
+ */
+function resolveChallengeAudience(
+  requestedUrl: string,
+  finalUrl: string,
+): string {
+  const base =
     typeof globalThis.location === "object"
-      ? new URL(url, globalThis.location.href)
-      : new URL(url)
-  const response = res.url ? new URL(res.url) : requested
+      ? globalThis.location.href
+      : undefined
+  const requested = new URL(requestedUrl, base)
+  const response = new URL(finalUrl)
   if (response.origin !== requested.origin) {
     throw new Error(
       `eip3009: refusing to sign after cross-origin redirect from ${requested.origin} to ${response.origin}`,

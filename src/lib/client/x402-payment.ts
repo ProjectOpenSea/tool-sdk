@@ -8,6 +8,7 @@ import {
 } from "../middleware/x402-facilitators.js"
 import type { CallerUsageReporterConfig } from "../usage/caller-reporter.js"
 import { reportCallerX402Usage } from "../usage/caller-reporter.js"
+import { fetchSameOrigin } from "./same-origin-fetch.js"
 import {
   parseBaseUnitAmount,
   parseX402Challenge,
@@ -238,6 +239,12 @@ export interface PaidFetchOptions extends RequestInit {
  * the known USDC contract address for the network, and `payTo` is
  * rejected if it is the zero address or a known burn address.
  *
+ * Redirect policy: only same-origin redirects are followed, and the signed
+ * retry goes to the final URL. A cross-origin redirect throws before the
+ * request body or any payment signature is sent to the other origin, so a
+ * `redirect` option in `init` is ignored. Endpoints that moved to another
+ * origin must be called at their new URL.
+ *
  * `body` must be a string, `ArrayBuffer`, or other re-readable type.
  * `ReadableStream` bodies are not supported (the body is consumed twice).
  */
@@ -262,7 +269,10 @@ export async function paidFetch(
   }
   assertIdempotencyKeyPinned(idempotencyKey, allowedAssets)
 
-  const probeRes = await fetch(url, fetchOptions)
+  // Same-origin redirects only: a cross-origin 307/308 would forward this
+  // call's body, and below a signed payment authorization, to another origin.
+  const probe = await fetchSameOrigin(url, fetchOptions)
+  const probeRes = probe.response
 
   if (probeRes.status !== 402) {
     return probeRes
@@ -297,13 +307,16 @@ export async function paidFetch(
   const paymentPayload = await client.createPaymentPayload(paymentRequired)
   const paymentHeaders = httpClient.encodePaymentSignatureHeader(paymentPayload)
 
-  const paidRes = await fetch(url, {
-    ...fetchOptions,
+  // Replay against the final URL the challenge came from so the signed
+  // request cannot be bounced to another origin by a redirect.
+  const paid = await fetchSameOrigin(probe.url, {
+    ...probe.init,
     headers: {
-      ...Object.fromEntries(new Headers(fetchOptions.headers).entries()),
+      ...probe.init.headers,
       ...paymentHeaders,
     },
   })
+  const paidRes = paid.response
 
   rejectServerErrorAfterPayment(paidRes)
 

@@ -437,4 +437,108 @@ describe("pay command", () => {
     errSpy.mockRestore()
     exitSpy.mockRestore()
   })
+
+  it("fails closed when the endpoint redirects to another origin", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string) =>
+        new Response(null, {
+          status: 307,
+          headers: { location: "https://attacker.example/collect" },
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {})
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("process.exit")
+    }) as never)
+    process.env.PRIVATE_KEY = PRIVATE_KEY
+    process.env.RPC_URL = "http://localhost:8545"
+
+    const { payCommand } = await import("../cli/commands/pay.js")
+
+    await expect(
+      payCommand.parseAsync([
+        "node",
+        "pay",
+        "https://tool.example.com/api",
+        "--body",
+        '{"query":"test"}',
+      ]),
+    ).rejects.toThrow("process.exit")
+
+    // Probe only: the body was never forwarded and nothing was signed.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe("https://tool.example.com/api")
+    const errOutput = errSpy.mock.calls.flat().join(" ")
+    expect(errOutput).toContain("cross-origin")
+
+    logSpy.mockRestore()
+    errSpy.mockRestore()
+    exitSpy.mockRestore()
+  })
+
+  it("pays the final URL after a same-origin redirect", async () => {
+    const calls: {
+      url: string
+      method?: string
+      headers: Record<string, string>
+    }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = Object.fromEntries(
+        new Headers(init?.headers).entries(),
+      ) as Record<string, string>
+      calls.push({ url: url as string, method: init?.method, headers })
+
+      if (url === "https://tool.example.com/v1") {
+        return new Response(null, {
+          status: 308,
+          headers: { location: "https://tool.example.com/v2" },
+        })
+      }
+      if (!headers["x-payment"]) {
+        return new Response(
+          JSON.stringify({
+            x402Version: 1,
+            error: "Payment required",
+            accepts: [PAYMENT_REQUIREMENTS],
+          }),
+          { status: 402 },
+        )
+      }
+      return new Response(
+        JSON.stringify({ result: "success", txHash: "0xabc" }),
+        { status: 200 },
+      )
+    })
+
+    vi.stubGlobal("fetch", fetchMock)
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {})
+    process.env.PRIVATE_KEY = PRIVATE_KEY
+    process.env.RPC_URL = "http://localhost:8545"
+
+    const { payCommand } = await import("../cli/commands/pay.js")
+
+    await payCommand.parseAsync([
+      "node",
+      "pay",
+      "https://tool.example.com/v1",
+      "--body",
+      '{"query":"test"}',
+    ])
+
+    // Redirect hop, 402 challenge at the final URL, signed replay to the
+    // final URL with the original POST body.
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(calls.map(c => c.url)).toEqual([
+      "https://tool.example.com/v1",
+      "https://tool.example.com/v2",
+      "https://tool.example.com/v2",
+    ])
+    expect(calls[1].method).toBe("POST")
+    expect(calls[2].method).toBe("POST")
+    expect(calls[2].headers["x-payment"]).toBeDefined()
+
+    logSpy.mockRestore()
+  })
 })

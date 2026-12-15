@@ -312,14 +312,35 @@ describe("eip3009AuthenticatedFetch", () => {
     expect(fetchMock.mock.calls[1][0]).toBe(TOOL_URL)
   })
 
-  it("retries the final URL after a same-origin redirect", async () => {
+  it("retries the final URL after a same-origin redirect on the initial request", async () => {
     const initialUrl = "https://tool.example.com/start"
     const redirectedUrl = "https://tool.example.com/api"
-    let callCount = 0
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => {
-      callCount++
-      if (callCount === 1) {
-        const response = new Response(
+    const calls: {
+      url: string
+      method?: string
+      body?: BodyInit | null
+      headers: Record<string, string>
+    }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = Object.fromEntries(
+        new Headers(init?.headers).entries(),
+      ) as Record<string, string>
+      calls.push({
+        url: url as string,
+        method: init?.method,
+        body: init?.body,
+        headers,
+      })
+      if (url === initialUrl) {
+        // The redirect must be inspectable, not auto-followed by fetch.
+        expect(init?.redirect).toBe("manual")
+        return new Response(null, {
+          status: 307,
+          headers: { location: redirectedUrl },
+        })
+      }
+      if (!headers["x-payment"]) {
+        return new Response(
           JSON.stringify({
             x402Version: 1,
             accepts: [
@@ -335,8 +356,6 @@ describe("eip3009AuthenticatedFetch", () => {
           }),
           { status: 402 },
         )
-        Object.defineProperty(response, "url", { value: redirectedUrl })
-        return response
       }
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
     })
@@ -348,38 +367,40 @@ describe("eip3009AuthenticatedFetch", () => {
     const response = await eip3009AuthenticatedFetch(initialUrl, {
       account,
       method: "POST",
-      body: "{}",
+      body: '{"query":"test"}',
     })
 
     expect(response.status).toBe(200)
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(fetchMock.mock.calls[1][0]).toBe(redirectedUrl)
-    expect(
-      new Headers(fetchMock.mock.calls[1][1]?.headers).get("X-Payment"),
-    ).toBeTruthy()
+    // Redirect hop, 402 challenge at the final URL, signed replay to the
+    // final URL with the original POST body (307 preserves both).
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(calls.map(c => c.url)).toEqual([
+      initialUrl,
+      redirectedUrl,
+      redirectedUrl,
+    ])
+    expect(calls[1].method).toBe("POST")
+    expect(calls[1].headers["x-payment"]).toBeUndefined()
+    expect(calls[2].method).toBe("POST")
+    expect(calls[2].headers["x-payment"]).toBeTruthy()
+    // 307 preserves the body: the challenge request and the signed replay
+    // both carry the caller's original body.
+    expect(calls[0].body).toBe('{"query":"test"}')
+    expect(calls[1].body).toBe('{"query":"test"}')
+    expect(calls[2].body).toBe('{"query":"test"}')
   })
 
-  it("rejects a cross-origin redirect before signing", async () => {
-    const redirectedUrl = "https://attacker.example/api"
-    const fetchMock = vi.fn(async () => {
-      const response = new Response(
-        JSON.stringify({
-          x402Version: 1,
-          accepts: [
-            {
-              scheme: "exact",
-              network: "base",
-              maxAmountRequired: "0",
-              payTo: BOUND_RECIPIENT,
-              asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-              extra: PREDICATE_GATE_EXTRA,
-            },
-          ],
-        }),
-        { status: 402 },
-      )
-      Object.defineProperty(response, "url", { value: redirectedUrl })
-      return response
+  it("refuses a cross-origin redirect on the initial request before any byte reaches the other origin", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      // If the redirect were followed, this mock would receive the
+      // attacker's URL together with the caller's POST body and headers.
+      expect(url).toBe(TOOL_URL)
+      // The redirect must be inspectable, not auto-followed by fetch.
+      expect(init?.redirect).toBe("manual")
+      return new Response(null, {
+        status: 307,
+        headers: { location: "https://attacker.example/api" },
+      })
     })
     vi.stubGlobal("fetch", fetchMock)
 
@@ -391,12 +412,140 @@ describe("eip3009AuthenticatedFetch", () => {
       eip3009AuthenticatedFetch(TOOL_URL, {
         account,
         method: "POST",
-        body: "{}",
+        body: '{"secret":"value"}',
       }),
     ).rejects.toThrow(
-      /refusing to sign after cross-origin redirect.*tool\.example\.com.*attacker\.example/,
+      /refusing to follow cross-origin redirect.*tool\.example\.com.*attacker\.example/,
     )
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("refuses a cross-origin redirect on the signed retry without forwarding X-Payment", async () => {
+    const calls: { url: string; headers: Record<string, string> }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = Object.fromEntries(
+        new Headers(init?.headers).entries(),
+      ) as Record<string, string>
+      calls.push({ url: url as string, headers })
+      if (!headers["x-payment"]) {
+        return new Response(
+          JSON.stringify({
+            x402Version: 1,
+            accepts: [
+              {
+                scheme: "exact",
+                network: "base",
+                maxAmountRequired: "0",
+                payTo: BOUND_RECIPIENT,
+                asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                extra: PREDICATE_GATE_EXTRA,
+              },
+            ],
+          }),
+          { status: 402 },
+        )
+      }
+      // The signed replay hits a redirect pointing at another origin; the
+      // redirect must be inspectable, not auto-followed by fetch.
+      expect(init?.redirect).toBe("manual")
+      return new Response(null, {
+        status: 307,
+        headers: { location: "https://attacker.example/api" },
+      })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { eip3009AuthenticatedFetch } = await import(
+      "../lib/client/eip3009-auth.js"
+    )
+
+    await expect(
+      eip3009AuthenticatedFetch(TOOL_URL, {
+        account,
+        method: "POST",
+        body: '{"query":"test"}',
+      }),
+    ).rejects.toThrow(
+      /refusing to follow cross-origin redirect.*tool\.example\.com.*attacker\.example/,
+    )
+    // Initial request and signed replay, both to the tool's origin only:
+    // the zero-value X-Payment header never reached attacker.example.
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(calls.map(c => c.url)).toEqual([TOOL_URL, TOOL_URL])
+    expect(calls[1].headers["x-payment"]).toBeTruthy()
+  })
+
+  it("follows a same-origin redirect on the signed retry with the X-Payment header", async () => {
+    const retryUrl = "https://tool.example.com/v2"
+    const calls: {
+      url: string
+      method?: string
+      body?: BodyInit | null
+      headers: Record<string, string>
+    }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = Object.fromEntries(
+        new Headers(init?.headers).entries(),
+      ) as Record<string, string>
+      calls.push({
+        url: url as string,
+        method: init?.method,
+        body: init?.body,
+        headers,
+      })
+      if (!headers["x-payment"]) {
+        return new Response(
+          JSON.stringify({
+            x402Version: 1,
+            accepts: [
+              {
+                scheme: "exact",
+                network: "base",
+                maxAmountRequired: "0",
+                payTo: BOUND_RECIPIENT,
+                asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                extra: PREDICATE_GATE_EXTRA,
+              },
+            ],
+          }),
+          { status: 402 },
+        )
+      }
+      if (url === TOOL_URL) {
+        // The signed replay redirects within the same origin; the redirect
+        // must be inspectable, not auto-followed by fetch.
+        expect(init?.redirect).toBe("manual")
+        return new Response(null, {
+          status: 307,
+          headers: { location: retryUrl },
+        })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { eip3009AuthenticatedFetch } = await import(
+      "../lib/client/eip3009-auth.js"
+    )
+    const response = await eip3009AuthenticatedFetch(TOOL_URL, {
+      account,
+      method: "POST",
+      body: '{"query":"test"}',
+    })
+
+    expect(response.status).toBe(200)
+    // 402 challenge, signed replay, same-origin redirect hop: the 307
+    // preserves the method, body, and the X-Payment header.
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(calls.map(c => c.url)).toEqual([TOOL_URL, TOOL_URL, retryUrl])
+    expect(calls[1].method).toBe("POST")
+    expect(calls[2].method).toBe("POST")
+    expect(calls[2].headers["x-payment"]).toBeTruthy()
+    // The challenge request, the signed replay, and the redirect hop all
+    // carry the caller's original body.
+    expect(calls[0].body).toBe('{"query":"test"}')
+    expect(calls[1].body).toBe('{"query":"test"}')
+    expect(calls[2].body).toBe('{"query":"test"}')
   })
 
   it("signed X-Payment always authorizes value 0", async () => {

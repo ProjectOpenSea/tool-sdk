@@ -3,6 +3,7 @@ import { x402HTTPClient } from "@x402/core/client"
 import type { Account } from "viem"
 import type { CallerUsageReporterConfig } from "../usage/caller-reporter.js"
 import { reportCallerX402Usage } from "../usage/caller-reporter.js"
+import { fetchSameOrigin } from "./same-origin-fetch.js"
 import { parseX402Challenge, resolveNetwork } from "./x402-challenge.js"
 import {
   assertIdempotencyKeyPinned,
@@ -40,6 +41,12 @@ export interface PaidAuthenticatedFetchOptions extends RequestInit {
  * challenges (predicate gate's zero-value challenge, then x402's real
  * payment challenge) via a retry loop.
  *
+ * Redirect policy: only same-origin redirects are followed, and each signed
+ * retry goes to the final URL. A cross-origin redirect throws before the
+ * request body or any payment signature is sent to the other origin, so a
+ * `redirect` option in `init` is ignored. Endpoints that moved to another
+ * origin must be called at their new URL.
+ *
  * `body` must be a string, `ArrayBuffer`, or other re-readable type.
  * `ReadableStream` bodies are not supported (the body is consumed twice).
  */
@@ -71,13 +78,16 @@ export async function paidAuthenticatedFetch(
   }
   assertIdempotencyKeyPinned(idempotencyKey, allowedAssets)
 
-  const baseHeaders = Object.fromEntries(
-    new Headers(fetchOptions.headers).entries(),
-  )
-
   const paymentSigner = signer ?? account
   const MAX_402_RETRIES = 2
-  let res = await fetch(url, { ...fetchOptions, headers: baseHeaders })
+  // Same-origin redirects only (see fetchSameOrigin). `current` tracks the
+  // final URL and replayable init so each signed retry goes where its
+  // challenge came from instead of re-traversing the redirect chain.
+  let current = await fetchSameOrigin(url, fetchOptions)
+  // The caller's own headers, normalized: each retry merges its payment
+  // header over these, never over a previous retry's payment header.
+  const baseHeaders = current.init.headers
+  let res = current.response
 
   // maxAmount is a per-invocation spending cap. The two-challenge loop only
   // exists for the legacy predicate-gate flow (zero-value challenge, then the
@@ -140,13 +150,17 @@ export async function paidAuthenticatedFetch(
     const paymentHeaders =
       httpClient.encodePaymentSignatureHeader(paymentPayload)
 
-    res = await fetch(url, {
-      ...fetchOptions,
+    // Replay against the final URL the challenge came from so the signed
+    // request cannot be bounced to another origin by a redirect.
+    const next = await fetchSameOrigin(current.url, {
+      ...current.init,
       headers: {
         ...baseHeaders,
         ...paymentHeaders,
       },
     })
+    current = next
+    res = next.response
 
     rejectServerErrorAfterPayment(res)
 

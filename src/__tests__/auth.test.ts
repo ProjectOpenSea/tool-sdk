@@ -13,6 +13,12 @@ const BOUND_RECIPIENT = derivePredicateGateRecipient({
   toolId: TOOL_ID,
   operatorAddress: OPERATOR,
 })
+const TOOL_V2_URL = "https://tool.example.com/v2"
+const BOUND_RECIPIENT_V2 = derivePredicateGateRecipient({
+  audience: TOOL_V2_URL,
+  toolId: TOOL_ID,
+  operatorAddress: OPERATOR,
+})
 const PREDICATE_GATE_EXTRA = {
   name: "USD Coin",
   version: "2",
@@ -85,15 +91,16 @@ describe("auth command", () => {
 
     // First call: no auth headers
     expect(calls[0].headers.Authorization).toBeUndefined()
-    expect(calls[0].headers["X-Payment"]).toBeUndefined()
+    expect(calls[0].headers["x-payment"]).toBeUndefined()
     expect(calls[0].headers["content-type"]).toBe("application/json")
 
-    // Second call: X-Payment only
+    // Second call: X-Payment only. fetchSameOrigin normalizes header names
+    // to lowercase; HTTP header names are case-insensitive.
     expect(calls[1].headers.Authorization).toBeUndefined()
-    expect(calls[1].headers["X-Payment"]).toBeDefined()
+    expect(calls[1].headers["x-payment"]).toBeDefined()
 
     // X-Payment should be valid base64-decodable JSON
-    const xPayment = calls[1].headers["X-Payment"]
+    const xPayment = calls[1].headers["x-payment"]
     const json = Buffer.from(xPayment, "base64").toString("utf-8")
     const payload = JSON.parse(json)
     expect(payload.x402Version).toBe(1)
@@ -157,7 +164,7 @@ describe("auth command", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
 
     expect(calls[0].headers.Authorization).toBeUndefined()
-    expect(calls[1].headers["X-Payment"]).toBeDefined()
+    expect(calls[1].headers["x-payment"]).toBeDefined()
 
     logSpy.mockRestore()
   })
@@ -228,6 +235,128 @@ describe("auth command", () => {
     expect(output).toContain("Access denied")
     expect(output).toContain("0xabcdefabcdefabcdefabcdefabcdefabcdefabcd")
     expect(output).toContain("tool-sdk inspect --tool-id 42")
+
+    logSpy.mockRestore()
+  })
+
+  it("fails closed when the endpoint redirects to another origin", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      // If the redirect were followed, this mock would receive the
+      // attacker's URL together with the caller's POST body and headers.
+      expect(url).toBe(TOOL_URL)
+      // The redirect must be inspectable, not auto-followed by fetch.
+      expect(init?.redirect).toBe("manual")
+      return new Response(null, {
+        status: 307,
+        headers: { location: "https://attacker.example/api" },
+      })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {})
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("process.exit")
+    }) as never)
+    process.env.PRIVATE_KEY = PRIVATE_KEY
+    process.env.RPC_URL = "http://localhost:8545"
+
+    const { authCommand } = await import("../cli/commands/auth.js")
+
+    await expect(
+      authCommand.parseAsync([
+        "node",
+        "auth",
+        TOOL_URL,
+        "--body",
+        '{"query":"test"}',
+      ]),
+    ).rejects.toThrow("process.exit")
+
+    // Initial request only: the POST body was never forwarded cross-origin.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe(TOOL_URL)
+    const errOutput = errSpy.mock.calls.flat().join(" ")
+    expect(errOutput).toContain("cross-origin")
+
+    logSpy.mockRestore()
+    errSpy.mockRestore()
+    exitSpy.mockRestore()
+  })
+
+  it("authenticates at the final URL after a same-origin redirect", async () => {
+    const calls: {
+      url: string
+      method?: string
+      body?: BodyInit | null
+      headers: Record<string, string>
+    }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = Object.fromEntries(
+        new Headers(init?.headers).entries(),
+      ) as Record<string, string>
+      calls.push({
+        url: url as string,
+        method: init?.method,
+        body: init?.body,
+        headers,
+      })
+      if (url === TOOL_URL) {
+        // The redirect must be inspectable, not auto-followed by fetch.
+        expect(init?.redirect).toBe("manual")
+        return new Response(null, {
+          status: 308,
+          headers: { location: TOOL_V2_URL },
+        })
+      }
+      if (!headers["x-payment"]) {
+        return new Response(
+          JSON.stringify({
+            x402Version: 1,
+            error: "X-PAYMENT header is required",
+            accepts: [
+              {
+                scheme: "exact",
+                network: "base",
+                maxAmountRequired: "0",
+                payTo: BOUND_RECIPIENT_V2,
+                asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                extra: PREDICATE_GATE_EXTRA,
+              },
+            ],
+          }),
+          { status: 402 },
+        )
+      }
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {})
+    process.env.PRIVATE_KEY = PRIVATE_KEY
+    process.env.RPC_URL = "http://localhost:8545"
+
+    const { authCommand } = await import("../cli/commands/auth.js")
+
+    await authCommand.parseAsync([
+      "node",
+      "auth",
+      TOOL_URL,
+      "--body",
+      '{"query":"test"}',
+    ])
+
+    // Redirect hop, 402 challenge at the final URL, signed replay to the
+    // final URL with the original POST body (308 preserves both).
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(calls.map(c => c.url)).toEqual([TOOL_URL, TOOL_V2_URL, TOOL_V2_URL])
+    expect(calls[1].method).toBe("POST")
+    expect(calls[2].method).toBe("POST")
+    expect(calls[2].headers["x-payment"]).toBeDefined()
+    // 308 preserves the body: the challenge request and the signed replay
+    // both carry the caller's original body.
+    expect(calls[0].body).toBe('{"query":"test"}')
+    expect(calls[1].body).toBe('{"query":"test"}')
+    expect(calls[2].body).toBe('{"query":"test"}')
 
     logSpy.mockRestore()
   })

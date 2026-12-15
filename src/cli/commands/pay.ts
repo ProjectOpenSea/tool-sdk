@@ -1,6 +1,10 @@
 import { Command } from "commander"
 import pc from "picocolors"
 import {
+  fetchSameOrigin,
+  type SameOriginFetchResult,
+} from "../../lib/client/same-origin-fetch.js"
+import {
   parseX402Challenge,
   resolveNetwork,
 } from "../../lib/client/x402-challenge.js"
@@ -275,14 +279,17 @@ async function runPaymentOnly(
   let method = initialMethod
   let { requestUrl, init } = buildRequest(url, params, method)
 
-  let probeRes: globalThis.Response
+  // Same-origin redirects only: a cross-origin 307/308 would forward the
+  // caller's body, and below a signed payment authorization, to another origin.
+  let probe: SameOriginFetchResult
   try {
-    probeRes = await fetch(requestUrl, init)
+    probe = await fetchSameOrigin(requestUrl, init)
   } catch (err) {
     console.error(pc.red(`Error: Failed to reach ${requestUrl}`))
     console.error(pc.dim(err instanceof Error ? err.message : String(err)))
     process.exit(1)
   }
+  let probeRes = probe.response
 
   // Many x402 tools (especially bazaar-discovered ones) only serve GET. If the
   // caller didn't pin a method and a POST probe 404/405s, retry as GET.
@@ -297,12 +304,13 @@ async function runPaymentOnly(
     method = "GET"
     ;({ requestUrl, init } = buildRequest(url, params, method))
     try {
-      probeRes = await fetch(requestUrl, init)
+      probe = await fetchSameOrigin(requestUrl, init)
     } catch (err) {
       console.error(pc.red(`Error: Failed to reach ${requestUrl}`))
       console.error(pc.dim(err instanceof Error ? err.message : String(err)))
       process.exit(1)
     }
+    probeRes = probe.response
   }
 
   if (probeRes.status !== 402) {
@@ -367,14 +375,17 @@ async function runPaymentOnly(
 
   let paidRes: globalThis.Response
   try {
-    paidRes = await fetch(requestUrl, {
-      ...init,
+    // Replay against the final URL the challenge came from so the signed
+    // request cannot be bounced to another origin by a redirect.
+    const paid = await fetchSameOrigin(probe.url, {
+      ...probe.init,
       headers: {
-        ...(init.headers as Record<string, string>),
+        ...probe.init.headers,
         ...paymentHeaders,
       },
       signal: AbortSignal.timeout(30_000),
     })
+    paidRes = paid.response
   } catch (err) {
     console.error(pc.red("Error: Paid request failed"))
     console.error(pc.dim(err instanceof Error ? err.message : String(err)))

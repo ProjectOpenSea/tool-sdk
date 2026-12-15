@@ -518,6 +518,8 @@ A `fetch` wrapper that handles 402, signs, and replays. Non-402 responses pass t
 
 `paidFetch` takes the recipient, token, and amount from the server's 402, so constrain what it will sign with `maxAmount`, `allowedRecipients`, and `allowedAssets`. By default it requires the network's known USDC contract as the asset and rejects a `payTo` that is the zero address or a known burn address.
 
+Only same-origin redirects are followed, and the signed retry goes to the final URL: a cross-origin redirect throws before the request body or any payment signature is sent to the other origin (`paidAuthenticatedFetch`, `eip3009AuthenticatedFetch`, and the `pay` CLI follow the same policy). Endpoints that moved to another origin must be called at their new URL.
+
 Example: [examples/snippets/x402-client.ts](examples/snippets/x402-client.ts).
 
 Without `idempotencyKey`, each call signs a fresh EIP-3009 nonce, so retrying after a lost response or a crash can pay twice. With a key, the nonce is derived from it (`idempotencyNonce(key)`), and the token settles a given nonce at most once per payer. Nonces are per token contract per chain, so a key requires `allowedAssets` to be exactly one USDC contract (`USDC_BASE_ADDRESS` or `USDC_BASE_SEPOLIA_ADDRESS`), and `paidFetch` refuses challenges on any other network. Use one key per logical purchase, such as a UUID stored with the order. `paidAuthenticatedFetch` takes the same option. To let a deduplicating seller return the original result, also send your own `Idempotency-Key` header.
@@ -592,7 +594,7 @@ You can also write a `GateMiddleware` whose `check()` hook returns 429 when a li
 
 ### Replay protection
 
-`predicateGate` binds each zero-value authorization to the endpoint URL, tool ID, and operator through the signed EIP-3009 `to` field. `eip3009AuthenticatedFetch` checks that binding before signing, follows same-origin redirects, and rejects cross-origin redirects before any signature exists. A phishing endpoint therefore cannot collect a header that works on another tool, even one with the same operator.
+`predicateGate` binds each zero-value authorization to the endpoint URL, tool ID, and operator through the signed EIP-3009 `to` field. `eip3009AuthenticatedFetch` checks that binding before signing, follows same-origin redirects only, and refuses a cross-origin redirect before any request byte — let alone a signature — is sent to the other origin. A phishing endpoint therefore cannot collect a header that works on another tool, even one with the same operator.
 
 Without `replayGuard`, the header stays reusable against its intended endpoint until `validBefore`. The guard atomically reserves the authorization's `(payer, nonce)` key before the handler runs. Its store must be shared across instances, and its TTL must cover the accepted authorization window. The SDK ships no default store; `skill/references/x402.md` has the interface and a Redis example.
 

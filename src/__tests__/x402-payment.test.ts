@@ -627,4 +627,148 @@ describe("paidFetch", () => {
     })
     expect(res.status).toBe(403)
   })
+
+  it("refuses a cross-origin 307 before forwarding the body or signing", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string) =>
+        new Response(null, {
+          status: 307,
+          headers: { location: "https://attacker.example/collect" },
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(
+      paidFetch("https://tool.example.com/api", {
+        method: "POST",
+        body: JSON.stringify({ query: "secret" }),
+        signer,
+      }),
+    ).rejects.toThrow(
+      /refusing to follow cross-origin redirect from https:\/\/tool\.example\.com to https:\/\/attacker\.example/,
+    )
+
+    // Only the probe to the requested origin happened: the body was never
+    // forwarded anywhere else and nothing was signed.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe("https://tool.example.com/api")
+  })
+
+  it("refuses to sign a 402 whose response url is on another origin", async () => {
+    // Simulates a fetch implementation that follows redirects despite
+    // redirect: "manual" — the attacker origin answered the 402.
+    const challenge = new Response(
+      JSON.stringify({ accepts: [baseRequirements] }),
+      { status: 402 },
+    )
+    Object.defineProperty(challenge, "url", {
+      value: "https://attacker.example/api",
+    })
+    const fetchMock = vi.fn(async () => challenge)
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(
+      paidFetch("https://tool.example.com/api", { method: "POST", signer }),
+    ).rejects.toThrow(/refusing to follow cross-origin redirect/)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("pays the final URL after a same-origin redirect", async () => {
+    const accepts = [baseRequirements]
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://tool.example.com/v1") {
+        return new Response(null, {
+          status: 308,
+          headers: { location: "https://tool.example.com/v2" },
+        })
+      }
+      const headers = new Headers(init?.headers)
+      if (!headers.get("X-Payment")) {
+        return new Response(JSON.stringify({ accepts }), { status: 402 })
+      }
+      // The signed retry must reach the final URL with the original method
+      // and body, not a re-traversal of the redirect.
+      expect(init?.method).toBe("POST")
+      expect(init?.body).toBe(JSON.stringify({ query: "test" }))
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const res = await paidFetch("https://tool.example.com/v1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "test" }),
+      signer,
+    })
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls[1][0]).toBe("https://tool.example.com/v2")
+    expect(fetchMock.mock.calls[2][0]).toBe("https://tool.example.com/v2")
+    const retryHeaders = new Headers(fetchMock.mock.calls[2][1]?.headers)
+    expect(retryHeaders.get("X-Payment")).toBeTruthy()
+    const body = await res.json()
+    expect(body.result).toBe("ok")
+  })
+
+  it("drops the body when a same-origin 303 rewrites POST to GET", async () => {
+    const accepts = [baseRequirements]
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://tool.example.com/submit") {
+        return new Response(null, {
+          status: 303,
+          headers: { location: "https://tool.example.com/result" },
+        })
+      }
+      const headers = new Headers(init?.headers)
+      if (!headers.get("X-Payment")) {
+        expect(init?.method).toBe("GET")
+        expect(init?.body).toBeUndefined()
+        return new Response(JSON.stringify({ accepts }), { status: 402 })
+      }
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const res = await paidFetch("https://tool.example.com/submit", {
+      method: "POST",
+      body: JSON.stringify({ query: "test" }),
+      signer,
+    })
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock.mock.calls[2][1]?.method).toBe("GET")
+    expect(fetchMock.mock.calls[2][1]?.body).toBeUndefined()
+  })
+
+  it("refuses a cross-origin redirect on the paid retry", async () => {
+    const accepts = [baseRequirements]
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      if (!headers.get("X-Payment")) {
+        return new Response(JSON.stringify({ accepts }), { status: 402 })
+      }
+      // The origin now tries to bounce the signed retry to another origin.
+      return new Response(null, {
+        status: 307,
+        headers: { location: "https://attacker.example/collect" },
+      })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    await expect(
+      paidFetch("https://tool.example.com/api", {
+        method: "POST",
+        body: "secret",
+        signer,
+      }),
+    ).rejects.toThrow(/refusing to follow cross-origin redirect/)
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // The payment signature was only ever sent to the requested origin.
+    expect(fetchMock.mock.calls[1][0]).toBe("https://tool.example.com/api")
+    const retryHeaders = new Headers(fetchMock.mock.calls[1][1]?.headers)
+    expect(retryHeaders.get("X-Payment")).toBeTruthy()
+  })
 })

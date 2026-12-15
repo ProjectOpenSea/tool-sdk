@@ -752,4 +752,135 @@ describe("paidAuthenticatedFetch", () => {
       expect(paymentErr.message).toContain("payment was likely not settled")
     }
   })
+
+  it("refuses a cross-origin redirect before signing anything", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string) =>
+        new Response(null, {
+          status: 307,
+          headers: { location: "https://attacker.example/collect" },
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    await expect(
+      paidAuthenticatedFetch("https://my-tool.vercel.app/api/invoke", {
+        account,
+        method: "POST",
+        body: JSON.stringify({ query: "test" }),
+      }),
+    ).rejects.toThrow(
+      /refusing to follow cross-origin redirect from https:\/\/my-tool\.vercel\.app to https:\/\/attacker\.example/,
+    )
+
+    // Only the probe to the requested origin happened: the body was never
+    // forwarded anywhere else and nothing was signed.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "https://my-tool.vercel.app/api/invoke",
+    )
+  })
+
+  it("pays the final URL after a same-origin redirect through both challenges", async () => {
+    const calls: { url: string; init?: RequestInit }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url: url as string, init })
+      if (url === "https://my-tool.vercel.app/v1") {
+        return new Response(null, {
+          status: 308,
+          headers: { location: "https://my-tool.vercel.app/v2" },
+        })
+      }
+      const headers = new Headers(init?.headers)
+      if (!headers.get("X-Payment")) {
+        // Predicate gate: zero-value 402
+        return new Response(
+          JSON.stringify({
+            accepts: [
+              {
+                ...baseRequirements,
+                maxAmountRequired: "0",
+                payTo: "0x1234567890123456789012345678901234567890",
+              },
+            ],
+          }),
+          { status: 402 },
+        )
+      }
+      if (
+        calls.filter(c => c.url === "https://my-tool.vercel.app/v2").length ===
+        2
+      ) {
+        // x402 paywall: real-value 402
+        return new Response(JSON.stringify({ accepts: [baseRequirements] }), {
+          status: 402,
+        })
+      }
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    const res = await paidAuthenticatedFetch("https://my-tool.vercel.app/v1", {
+      account,
+      method: "POST",
+      body: "{}",
+    })
+
+    expect(res.status).toBe(200)
+    // Every signed retry goes straight to the final URL instead of
+    // re-traversing the redirect.
+    expect(calls.map(c => c.url)).toEqual([
+      "https://my-tool.vercel.app/v1",
+      "https://my-tool.vercel.app/v2",
+      "https://my-tool.vercel.app/v2",
+      "https://my-tool.vercel.app/v2",
+    ])
+    const finalHeaders = new Headers(calls[3].init?.headers)
+    expect(finalHeaders.get("X-Payment")).toBeTruthy()
+  })
+
+  it("refuses a cross-origin redirect when replaying a signed challenge", async () => {
+    const calls: { url: string; init?: RequestInit }[] = []
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url: url as string, init })
+      const headers = new Headers(init?.headers)
+      if (!headers.get("X-Payment")) {
+        return new Response(JSON.stringify({ accepts: [baseRequirements] }), {
+          status: 402,
+        })
+      }
+      // The origin now tries to bounce the signed retry to another origin.
+      return new Response(null, {
+        status: 307,
+        headers: { location: "https://attacker.example/collect" },
+      })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    await expect(
+      paidAuthenticatedFetch("https://my-tool.vercel.app/api/invoke", {
+        account,
+        method: "POST",
+        body: "{}",
+      }),
+    ).rejects.toThrow(/refusing to follow cross-origin redirect/)
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // The payment signature was only ever sent to the requested origin.
+    expect(calls[1].url).toBe("https://my-tool.vercel.app/api/invoke")
+    const retryHeaders = new Headers(calls[1].init?.headers)
+    expect(retryHeaders.get("X-Payment")).toBeTruthy()
+  })
 })
