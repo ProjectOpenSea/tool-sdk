@@ -905,4 +905,98 @@ describe("eip3009AuthenticatedFetch", () => {
     expect(res.status).toBe(402)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it("delegateFor: attaches X-Delegate-For and a gate-verifiable X-Delegate-Proof on the signed retry", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    let callCount = 0
+    const capturedInits: RequestInit[] = []
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedInits.push(init ?? {})
+      callCount++
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({
+            x402Version: 1,
+            error: "X-PAYMENT header is required",
+            accepts: [
+              {
+                scheme: "exact",
+                network: "base",
+                maxAmountRequired: "0",
+                payTo: BOUND_RECIPIENT,
+                asset: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                extra: PREDICATE_GATE_EXTRA,
+              },
+            ],
+          }),
+          { status: 402 },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { eip3009AuthenticatedFetch } = await import(
+      "../lib/client/eip3009-auth.js"
+    )
+
+    const res = await eip3009AuthenticatedFetch(TOOL_URL, {
+      account,
+      delegateFor: holder,
+      method: "POST",
+      body: "{}",
+    })
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    // First call carries no delegation headers.
+    const firstHeaders = new Headers(capturedInits[0].headers)
+    expect(firstHeaders.get("X-Delegate-For")).toBeNull()
+    expect(firstHeaders.get("X-Delegate-Proof")).toBeNull()
+
+    // Retry carries the holder plus a proof the gate actually verifies
+    // (real signature recovery, not mocked).
+    const secondHeaders = new Headers(capturedInits[1].headers)
+    expect(secondHeaders.get("X-Payment")).toBeTruthy()
+    expect(secondHeaders.get("X-Delegate-For")).toBe(holder)
+    const proofHeader = secondHeaders.get("X-Delegate-Proof")
+    expect(proofHeader).toBeTruthy()
+
+    const { verifyDelegationProof } = await import("../lib/delegation-proof.js")
+    const { normalizePredicateGateAudience } = await import(
+      "../lib/predicate-gate-audience.js"
+    )
+    const { xPaymentAuthorizationNonce } = await import(
+      "../lib/client/x402-payment.js"
+    )
+    const verification = await verifyDelegationProof({
+      proofHeader: proofHeader as string,
+      expectedAgent: account.address,
+      expectedHolder: holder,
+      expectedAudience: normalizePredicateGateAudience(TOOL_URL),
+      expectedPaymentNonce: xPaymentAuthorizationNonce(
+        secondHeaders.get("X-Payment") as string,
+      ),
+      chainId: 8453,
+    })
+    expect(verification.ok).toBe(true)
+  })
+
+  it("delegateFor: refuses a malformed holder address before any request", async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { eip3009AuthenticatedFetch } = await import(
+      "../lib/client/eip3009-auth.js"
+    )
+
+    await expect(
+      eip3009AuthenticatedFetch(TOOL_URL, {
+        account,
+        delegateFor: "0xnothex" as `0x${string}`,
+      }),
+    ).rejects.toThrow(/delegateFor must be a 0x-prefixed address/i)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
 })

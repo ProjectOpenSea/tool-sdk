@@ -1,5 +1,12 @@
 import type { Account } from "viem"
-import { derivePredicateGateRecipient } from "../predicate-gate-audience.js"
+import {
+  createDelegateProofHeader,
+  signDelegationProof,
+} from "../delegation-proof.js"
+import {
+  derivePredicateGateRecipient,
+  normalizePredicateGateAudience,
+} from "../predicate-gate-audience.js"
 import type {
   SignZeroValueAuthorizationParams,
   ZeroValueAuthorization,
@@ -10,6 +17,7 @@ import {
   type PaymentRequirements,
   signX402Payment,
   validatePaymentRequirements,
+  xPaymentAuthorizationNonce,
 } from "./x402-payment.js"
 
 export type { SignZeroValueAuthorizationParams, ZeroValueAuthorization }
@@ -18,6 +26,14 @@ export interface Eip3009AuthenticatedFetchOptions extends RequestInit {
   account: Account
   /** Restrict which `payTo` addresses the client will sign for. */
   allowedRecipients?: string[]
+  /**
+   * Holder address to act for via an onchain delegate.xyz delegation. When
+   * set, the signed retry carries `X-Delegate-For` plus an agent-signed
+   * `X-Delegate-Proof` binding that holder to this endpoint, which the
+   * predicate gates require. The holder must have delegated to `account`
+   * at https://delegate.xyz.
+   */
+  delegateFor?: `0x${string}`
 }
 
 /**
@@ -62,7 +78,13 @@ export async function eip3009AuthenticatedFetch(
   url: string,
   options: Eip3009AuthenticatedFetchOptions,
 ): Promise<Response> {
-  const { account, allowedRecipients, ...fetchOptions } = options
+  const { account, allowedRecipients, delegateFor, ...fetchOptions } = options
+
+  if (delegateFor !== undefined && !EVM_ADDRESS.test(delegateFor)) {
+    throw new Error(
+      "eip3009: delegateFor must be a 0x-prefixed address (the holder who delegated to this account)",
+    )
+  }
 
   // Same-origin redirects only (see fetchSameOrigin): a cross-origin
   // 307/308 would forward this call's body and headers to another origin.
@@ -112,7 +134,8 @@ export async function eip3009AuthenticatedFetch(
           `eip3009: payTo address ${requirements.payTo} is not bound to ${challengeAudience}`,
         )
       }
-      if (!resolveNetwork(requirements.network)) {
+      const resolvedNetwork = resolveNetwork(requirements.network)
+      if (!resolvedNetwork) {
         throw new Error(
           `x402: network ${requirements.network} is not supported — refusing to sign`,
         )
@@ -128,14 +151,31 @@ export async function eip3009AuthenticatedFetch(
         signer: account,
         paymentRequirements: { ...requirements, maxAmountRequired: "0" },
       })
+      const retryHeaders: Record<string, string> = {
+        ...baseHeaders,
+        "X-Payment": xPayment,
+      }
+      if (delegateFor) {
+        // The gate only honors X-Delegate-For when the same wallet that
+        // signed X-Payment also signed a proof binding this holder to this
+        // endpoint, so a captured payment header cannot be replayed with a
+        // substituted holder. The proof also names this payment's nonce, so
+        // it cannot be paired with a different payment.
+        const proof = await signDelegationProof({
+          signer: account,
+          holder: delegateFor,
+          audience: normalizePredicateGateAudience(challengeAudience),
+          paymentNonce: xPaymentAuthorizationNonce(xPayment),
+          chainId: resolvedNetwork.chainId,
+        })
+        retryHeaders["X-Delegate-For"] = delegateFor
+        retryHeaders["X-Delegate-Proof"] = createDelegateProofHeader(proof)
+      }
       // Replay against the final URL the challenge came from so the signed
       // header cannot be bounced to another origin by a redirect.
       const retry = await fetchSameOrigin(current.url, {
         ...current.init,
-        headers: {
-          ...baseHeaders,
-          "X-Payment": xPayment,
-        },
+        headers: retryHeaders,
       })
       return retry.response
     }

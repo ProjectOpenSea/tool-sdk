@@ -8,7 +8,7 @@ The SDK has two independent kinds of gate:
 
 | Gate | Purpose | How it works |
 |------|---------|--------------|
-| **Predicate gate** | Identity-based access control | The gate returns 402 with `PaymentRequirements` (`maxAmountRequired: "0"`). The caller verifies the endpoint binding, signs a zero-value `X-Payment`, and retries. The middleware recovers the address via `ecrecover` and staticcalls `IToolRegistry.tryHasAccess(toolId, caller, data)` to check the registered predicate. Supports [delegated agent access](#delegated-agent-access-delegatexyz) through the `X-Delegate-For` header. |
+| **Predicate gate** | Identity-based access control | The gate returns 402 with `PaymentRequirements` (`maxAmountRequired: "0"`). The caller verifies the endpoint binding, signs a zero-value `X-Payment`, and retries. The middleware recovers the address via `ecrecover` and staticcalls `IToolRegistry.tryHasAccess(toolId, caller, data)` to check the registered predicate. Supports [delegated agent access](#delegated-agent-access-delegatexyz) through the `X-Delegate-For` header plus an agent-signed `X-Delegate-Proof`. |
 | **x402 gate** | Payment-based access control | The caller sends an `X-Payment` header with a signed USDC transfer authorization, and a facilitator verifies and settles the payment |
 
 Use a predicate gate when access depends on **who the caller is**, and x402 when it depends on **paying per call**. You can [combine both](#combining-predicate-gating-with-x402-payment).
@@ -247,18 +247,21 @@ HTTP status: `402`.
 
 ## Delegated agent access (delegate.xyz)
 
-An AI agent can call a predicate-gated tool **on behalf of** an NFT holder without the holder's private key. The holder creates a delegation at [delegate.xyz](https://delegate.xyz), and the agent sends the holder's address along with its own EIP-3009 authorization.
+An AI agent can call a predicate-gated tool **on behalf of** an NFT holder without the holder's private key. The holder creates a delegation at [delegate.xyz](https://delegate.xyz), and the agent proves — with its own signature — that it is acting for that holder on this request.
 
 ### How it works
 
 1. The holder connects a wallet at [delegate.xyz](https://delegate.xyz) and delegates to the agent's address ("Delegate All" for full access).
-2. The agent signs an EIP-3009 authorization, proving it controls the agent wallet, and adds an `X-Delegate-For` header with the holder's address.
-3. The server verifies the agent's signature with `ecrecover`, then calls `checkDelegateForAll(agent, holder)` on the [DelegateRegistry V2](https://docs.delegate.xyz) contract to confirm the delegation exists onchain.
-4. If it does, the access predicate runs against the **holder**, not the agent.
+2. The agent signs an EIP-3009 authorization, proving it controls the agent wallet, and sends an `X-Delegate-For` header with the holder's address plus an `X-Delegate-Proof` header: an EIP-712 signature from the same wallet binding that holder to this endpoint.
+3. The server verifies the agent's `X-Payment` signature with `ecrecover`, then verifies the `X-Delegate-Proof`: it must be signed by the same agent, name the same holder, be bound to this endpoint's URL within a short validity window (at most 1 hour out), and name the accompanying `X-Payment`'s nonce — so a captured proof cannot be paired with a different payment.
+4. The server calls `checkDelegateForAll(agent, holder)` on the [DelegateRegistry V2](https://docs.delegate.xyz) contract to confirm the delegation exists onchain.
+5. If it does, the access predicate runs against the **holder**, not the agent.
+
+The signed proof matters: the `X-Payment` authorization alone cannot name a holder, so without it anyone who captures a still-valid `X-Payment` header could replay it with any holder delegated to that agent. A bare `X-Delegate-For` header is rejected with `401`.
 
 ### Agent-side code
 
-Use `eip3009AuthenticatedFetch` with an extra `X-Delegate-For` header:
+Use `eip3009AuthenticatedFetch` with the `delegateFor` option; the client signs the proof and attaches both headers:
 
 ```typescript
 import { eip3009AuthenticatedFetch } from "@opensea/tool-sdk"
@@ -270,16 +273,34 @@ const response = await eip3009AuthenticatedFetch(toolUrl, {
   method: "POST",
   headers: {
     "Content-Type": "application/json",
-    "X-Delegate-For": holderAddress, // the wallet that delegated to this agent
   },
+  delegateFor: holderAddress, // the wallet that delegated to this agent
   account: agentAccount,
   body: JSON.stringify({ query: "hello" }),
 })
 ```
 
+`paidAuthenticatedFetch` accepts the same `delegateFor` option for `paidPredicateGate` endpoints. To build the headers yourself, sign with `signDelegationProof` and encode with `createDelegateProofHeader`:
+
+```typescript
+import { createDelegateProofHeader, signDelegationProof } from "@opensea/tool-sdk"
+
+const proof = await signDelegationProof({
+  signer: agentAccount, // must be the wallet that signs X-Payment
+  holder: holderAddress,
+  audience: toolUrl, // the endpoint the proof authorizes
+  paymentNonce: authorization.nonce, // the EIP-3009 nonce of the X-Payment sent with this request
+  chainId: 8453, // the x402 network from the 402 challenge (Base)
+})
+const headers = {
+  "X-Delegate-For": holderAddress,
+  "X-Delegate-Proof": createDelegateProofHeader(proof),
+}
+```
+
 ### Server-side behavior
 
-The server needs no code changes: `predicateGate` handles `X-Delegate-For` itself. Once `ecrecover` and `checkDelegateForAll` confirm the delegation:
+The server needs no code changes: `predicateGate` and `paidPredicateGate` handle both headers themselves. Once the signatures and `checkDelegateForAll` confirm the delegation:
 
 - `ctx.callerAddress` is set to the **holder's** address (the predicate subject)
 - `ctx.agentAddress` is set to the **agent's** address (the EIP-3009 signer)
@@ -290,6 +311,8 @@ The server needs no code changes: `predicateGate` handles `X-Delegate-For` itsel
 | Outcome | Status | Body |
 |---------|--------|------|
 | Invalid `X-Delegate-For` format | `400` | `{ error }` |
+| Missing `X-Delegate-Proof` | `401` | `{ error, hint }` |
+| Invalid, expired, or mismatched proof | `401` | `{ error }` |
 | Delegation not found onchain | `403` | `{ error, hint }` |
 | Delegate registry call failed | `502` | `{ error }` |
 | Holder fails access predicate | `403` | `{ error, toolId, predicate }` |

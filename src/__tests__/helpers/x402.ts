@@ -34,7 +34,7 @@ export type XPaymentHeaderBuilder = (
   network?: string,
 ) => string
 
-const NONCE =
+export const NONCE =
   "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 const SIGNATURE = "0xabcd"
 /** Seconds of validity ahead of now, inside the gates' one hour cap. */

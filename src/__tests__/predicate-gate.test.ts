@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { derivePredicateGateRecipient } from "../lib/predicate-gate-audience.js"
 import type { ToolContext } from "../types.js"
+import { createDelegateProofHeaderBuilder } from "./helpers/delegation-proof.js"
 import { createXPaymentHeaderBuilder } from "./helpers/x402.js"
 
 const TEST_PREDICATE =
@@ -1053,6 +1054,14 @@ describe("predicateGate", () => {
   const TEST_HOLDER =
     "0x1111111111111111111111111111111111111111" as `0x${string}`
 
+  // Delegation proof bound to this gate's audience and agent; its (fake)
+  // signature recovery is mocked to TEST_CALLER.
+  const makeProofHeader = createDelegateProofHeaderBuilder({
+    agent: TEST_CALLER,
+    holder: TEST_HOLDER,
+    audience: TEST_AUDIENCE,
+  })
+
   it("delegation: checks the predicate against the holder and sets agentAddress", async () => {
     mockReadContract.mockResolvedValueOnce(true)
     mockTryHasAccess.mockResolvedValueOnce({ ok: true, granted: true })
@@ -1070,6 +1079,7 @@ describe("predicateGate", () => {
       headers: {
         "X-Payment": makeXPaymentHeader(),
         "X-Delegate-For": TEST_HOLDER,
+        "X-Delegate-Proof": makeProofHeader(),
       },
     })
     const response = await gate.check(request, ctx)
@@ -1129,6 +1139,7 @@ describe("predicateGate", () => {
       headers: {
         "X-Payment": makeXPaymentHeader(),
         "X-Delegate-For": TEST_HOLDER,
+        "X-Delegate-Proof": makeProofHeader(),
       },
     })
     const response = await gate.check(request, ctx)
@@ -1157,6 +1168,7 @@ describe("predicateGate", () => {
       headers: {
         "X-Payment": makeXPaymentHeader(),
         "X-Delegate-For": TEST_HOLDER,
+        "X-Delegate-Proof": makeProofHeader(),
       },
     })
     const response = await gate.check(request, ctx)

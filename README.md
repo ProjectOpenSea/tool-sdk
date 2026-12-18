@@ -431,20 +431,27 @@ The 402 challenge advertises the real price. The caller's `X-Payment` signature 
 
 #### Delegated agent access (delegate.xyz)
 
-An agent can call a predicate-gated tool for an NFT holder without the holder's key. The holder delegates to the agent at [delegate.xyz](https://delegate.xyz) (one onchain transaction, revocable), and the agent sends the holder's address.
+An agent can call a predicate-gated tool for an NFT holder without the holder's key. The holder delegates to the agent at [delegate.xyz](https://delegate.xyz) (one onchain transaction, revocable), and the agent proves it is acting for that holder on this request.
 
 Example: [examples/snippets/delegated-access.ts](examples/snippets/delegated-access.ts).
 
+Delegated calls send two extra headers. `X-Delegate-For` names the holder, and `X-Delegate-Proof` carries an EIP-712 signature from the same wallet that signs `X-Payment`, binding that holder to this endpoint. The signed proof is what prevents a captured `X-Payment` header from being replayed with a holder the agent never chose, so a bare `X-Delegate-For` is rejected with `401`.
+
+Pass the holder through the SDK clients and both headers are produced for you (the `delegateFor` option on `eip3009AuthenticatedFetch` and `paidAuthenticatedFetch`), or sign one manually with `signDelegationProof` and encode it with `createDelegateProofHeader`.
+
 With `X-Delegate-For` set, the middleware:
 
-1. Verifies the agent's identity as usual (`X-Payment` or `Authorization: EIP-3009`).
-2. Calls `checkDelegateForAll(agent, holder)` on the [delegate.xyz DelegateRegistry](https://docs.delegate.xyz).
-3. Runs the access predicate against the holder, not the agent.
-4. Sets `ctx.callerAddress` to the holder and `ctx.agentAddress` to the agent.
+1. Verifies the agent's identity as usual (`X-Payment`).
+2. Verifies the `X-Delegate-Proof` signature: it must be signed by the `X-Payment` signer, bind the same holder to this endpoint's URL, and name the accompanying `X-Payment`'s nonce (short validity window, at most 1 hour out).
+3. Calls `checkDelegateForAll(agent, holder)` on the [delegate.xyz DelegateRegistry](https://docs.delegate.xyz).
+4. Runs the access predicate against the holder, not the agent.
+5. Sets `ctx.callerAddress` to the holder and `ctx.agentAddress` to the agent.
 
 | Outcome | Status | Body |
 | --- | --- | --- |
 | Invalid `X-Delegate-For` format | `400` | `{ error }` |
+| Missing `X-Delegate-Proof` | `401` | `{ error, hint }` |
+| Invalid, expired, or mismatched proof | `401` | `{ error }` |
 | Delegation not found onchain | `403` | `{ error, hint }` |
 | Delegate registry call failed | `502` | `{ error }` |
 

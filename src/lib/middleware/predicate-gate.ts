@@ -7,6 +7,8 @@ import {
 import { base } from "viem/chains"
 import type { GateMiddleware, ToolContext } from "../../types.js"
 import { resolveNetwork } from "../client/x402-challenge.js"
+import { xPaymentAuthorizationNonce } from "../client/x402-payment.js"
+import { verifyDelegationProof } from "../delegation-proof.js"
 import {
   authorizationReplayKey,
   CDP_X402_FACILITATOR_URL,
@@ -20,7 +22,10 @@ import {
 import { IDelegateRegistryABI } from "../onchain/abis.js"
 import { DELEGATE_REGISTRY } from "../onchain/chains.js"
 import { ToolRegistryClient } from "../onchain/registry.js"
-import { derivePredicateGateRecipient } from "../predicate-gate-audience.js"
+import {
+  derivePredicateGateRecipient,
+  normalizePredicateGateAudience,
+} from "../predicate-gate-audience.js"
 import {
   usdcEip712Domain,
   type ZeroValueAuthorization,
@@ -109,7 +114,9 @@ export interface PredicateGateConfig {
  *
  * **Delegated agent access:** When the request includes an
  * `X-Delegate-For: <holderAddress>` header, the gate verifies the caller
- * normally, then checks the delegate.xyz DelegateRegistry to confirm
+ * normally, then requires an `X-Delegate-Proof` header: an EIP-712
+ * signature from the same agent wallet binding that holder to this
+ * endpoint. It then checks the delegate.xyz DelegateRegistry to confirm
  * the holder has delegated to the caller. If valid, the access predicate
  * runs against the **holder** (not the agent), and `ctx.agentAddress` is set.
  *
@@ -168,9 +175,12 @@ export function predicateGate(config: PredicateGateConfig): GateMiddleware {
       request: Request,
       ctx: Partial<ToolContext>,
     ): Promise<Response | null> {
+      const identityAudience = normalizePredicateGateAudience(
+        config.audience ?? request.url,
+      )
       const identityRecipient = config.operatorAddress
         ? derivePredicateGateRecipient({
-            audience: config.audience ?? request.url,
+            audience: identityAudience,
             toolId: config.toolId,
             operatorAddress: config.operatorAddress,
           })
@@ -222,6 +232,35 @@ export function predicateGate(config: PredicateGateConfig): GateMiddleware {
           )
         }
         const holderAddress = delegateForRaw as `0x${string}`
+
+        // The delegation subject must be covered by the agent's own
+        // signature: without this, anyone holding a captured X-Payment
+        // header could name any holder delegated to that agent onchain.
+        const proofHeader = request.headers.get("X-Delegate-Proof")
+        if (!proofHeader) {
+          return Response.json(
+            {
+              error:
+                "Predicate gate: X-Delegate-For requires an agent-signed X-Delegate-Proof header",
+              hint: "Sign the delegation proof with the same wallet that signs X-Payment — see docs/predicate-gating-guide.md (Delegated agent access)",
+            },
+            { status: 401 },
+          )
+        }
+        const proofResult = await verifyDelegationProof({
+          proofHeader,
+          expectedAgent: recoveredAddress,
+          expectedHolder: holderAddress,
+          expectedAudience: identityAudience,
+          expectedPaymentNonce: xPaymentAuthorizationNonce(paymentHeader),
+          chainId: identityChainId,
+        })
+        if (!proofResult.ok) {
+          return Response.json(
+            { error: proofResult.error },
+            { status: proofResult.status },
+          )
+        }
 
         let isDelegateValid: boolean
         try {
@@ -936,6 +975,36 @@ export function paidPredicateGate(
           )
         }
         const holderAddress = delegateForRaw as `0x${string}`
+
+        // The delegation subject must be covered by the agent's own
+        // signature: without this, anyone holding a captured X-Payment
+        // header could name any holder delegated to that agent onchain and
+        // settle the victim's USDC for their own request.
+        const proofHeader = request.headers.get("X-Delegate-Proof")
+        if (!proofHeader) {
+          return Response.json(
+            {
+              error:
+                "Paid predicate gate: X-Delegate-For requires an agent-signed X-Delegate-Proof header",
+              hint: "Sign the delegation proof with the same wallet that signs X-Payment — see docs/predicate-gating-guide.md (Delegated agent access)",
+            },
+            { status: 401 },
+          )
+        }
+        const proofResult = await verifyDelegationProof({
+          proofHeader,
+          expectedAgent: recoveredAddress,
+          expectedHolder: holderAddress,
+          expectedAudience: normalizePredicateGateAudience(resource),
+          expectedPaymentNonce: xPaymentAuthorizationNonce(paymentHeader),
+          chainId: identityChainId,
+        })
+        if (!proofResult.ok) {
+          return Response.json(
+            { error: proofResult.error },
+            { status: proofResult.status },
+          )
+        }
 
         let isDelegateValid: boolean
         try {

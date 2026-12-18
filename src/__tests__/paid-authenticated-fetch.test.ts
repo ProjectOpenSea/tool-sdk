@@ -883,4 +883,310 @@ describe("paidAuthenticatedFetch", () => {
     const retryHeaders = new Headers(calls[1].init?.headers)
     expect(retryHeaders.get("X-Payment")).toBeTruthy()
   })
+
+  it("delegateFor: attaches X-Delegate-For and a gate-verifiable X-Delegate-Proof on the signed retry", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    const TOOL_URL = "https://my-tool.vercel.app/api/invoke"
+    // Paid predicate gates advertise the bound resource in accepts[0].
+    const accepts = [{ ...baseRequirements, resource: TOOL_URL }]
+    let callCount = 0
+    const capturedInits: RequestInit[] = []
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedInits.push(init ?? {})
+      callCount++
+      if (callCount === 1) {
+        return new Response(JSON.stringify({ accepts }), { status: 402 })
+      }
+      return new Response(JSON.stringify({ result: "paid" }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    const res = await paidAuthenticatedFetch(TOOL_URL, {
+      account,
+      delegateFor: holder,
+      method: "POST",
+      body: JSON.stringify({ query: "test" }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    const firstHeaders = new Headers(capturedInits[0].headers)
+    expect(firstHeaders.get("X-Delegate-For")).toBeNull()
+    expect(firstHeaders.get("X-Delegate-Proof")).toBeNull()
+
+    const secondHeaders = new Headers(capturedInits[1].headers)
+    expect(secondHeaders.get("X-Delegate-For")).toBe(holder)
+    const proofHeader = secondHeaders.get("X-Delegate-Proof")
+    expect(proofHeader).toBeTruthy()
+
+    // The proof must verify against the challenge-advertised resource with
+    // the payment signer's address (real signature recovery, not mocked).
+    const { verifyDelegationProof } = await import("../lib/delegation-proof.js")
+    const { normalizePredicateGateAudience } = await import(
+      "../lib/predicate-gate-audience.js"
+    )
+    const { xPaymentAuthorizationNonce } = await import(
+      "../lib/client/x402-payment.js"
+    )
+    const verification = await verifyDelegationProof({
+      proofHeader: proofHeader as string,
+      expectedAgent: account.address,
+      expectedHolder: holder,
+      expectedAudience: normalizePredicateGateAudience(TOOL_URL),
+      expectedPaymentNonce: xPaymentAuthorizationNonce(
+        secondHeaders.get("X-Payment") as string,
+      ),
+      chainId: 8453,
+    })
+    expect(verification.ok).toBe(true)
+  })
+
+  it("delegateFor: refuses a malformed holder address before any request", async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    await expect(
+      paidAuthenticatedFetch("https://my-tool.vercel.app/api/invoke", {
+        account,
+        delegateFor: "0xnothex" as `0x${string}`,
+      }),
+    ).rejects.toThrow(/delegateFor must be a 0x-prefixed address/i)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("delegateFor: refuses a v2 challenge whose resource is not the URL being called", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    const TOOL_URL = "https://my-tool.vercel.app/api/invoke"
+    // A malicious endpoint must not obtain a proof for a victim gate's
+    // endpoint by advertising it as the challenge resource.
+    const VICTIM_RESOURCE = "https://canonical-tool.vercel.app/api/invoke"
+    const challenge = {
+      x402Version: 2,
+      accepts: [
+        {
+          scheme: "exact",
+          network: "eip155:8453",
+          amount: "6000",
+          payTo: baseRequirements.payTo,
+          asset: baseRequirements.asset,
+          extra: { name: "USD Coin", version: "2" },
+        },
+      ],
+      resource: { url: VICTIM_RESOURCE },
+    }
+    const header = Buffer.from(JSON.stringify(challenge)).toString("base64")
+    const signingAccount = privateKeyToAccount(generatePrivateKey())
+    const signTypedDataSpy = vi.spyOn(signingAccount, "signTypedData")
+    const signMessageSpy = vi.spyOn(signingAccount, "signMessage")
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 402,
+          headers: { "PAYMENT-REQUIRED": header },
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    await expect(
+      paidAuthenticatedFetch(TOOL_URL, {
+        account: signingAccount,
+        delegateFor: holder,
+        method: "POST",
+        body: JSON.stringify({ query: "test" }),
+      }),
+    ).rejects.toThrow(
+      `paidAuthenticatedFetch: refusing to sign a delegation proof — the challenge advertises ${VICTIM_RESOURCE}, not the URL being called (${TOOL_URL})`,
+    )
+    // Refused before any signature: nothing was signed, nothing retried.
+    expect(signTypedDataSpy).not.toHaveBeenCalled()
+    expect(signMessageSpy).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("delegateFor: refuses a v1 challenge whose top-level resource is not the URL being called", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    const TOOL_URL = "https://my-tool.vercel.app/api/invoke"
+    const VICTIM_RESOURCE = "https://canonical-tool.vercel.app/api/invoke"
+    const accepts = [{ ...baseRequirements }]
+    const signingAccount = privateKeyToAccount(generatePrivateKey())
+    const signTypedDataSpy = vi.spyOn(signingAccount, "signTypedData")
+    const signMessageSpy = vi.spyOn(signingAccount, "signMessage")
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ accepts, resource: VICTIM_RESOURCE }), {
+          status: 402,
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    await expect(
+      paidAuthenticatedFetch(TOOL_URL, {
+        account: signingAccount,
+        delegateFor: holder,
+        method: "POST",
+        body: JSON.stringify({ query: "test" }),
+      }),
+    ).rejects.toThrow(
+      `paidAuthenticatedFetch: refusing to sign a delegation proof — the challenge advertises ${VICTIM_RESOURCE}, not the URL being called (${TOOL_URL})`,
+    )
+    // Refused before any signature: nothing was signed, nothing retried.
+    expect(signTypedDataSpy).not.toHaveBeenCalled()
+    expect(signMessageSpy).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("delegateFor: falls back to the called URL when the challenge names no resource", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    const TOOL_URL = "https://my-tool.vercel.app/api/invoke"
+    const accepts = [baseRequirements]
+    let callCount = 0
+    const capturedInits: RequestInit[] = []
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedInits.push(init ?? {})
+      callCount++
+      if (callCount === 1) {
+        return new Response(JSON.stringify({ accepts }), { status: 402 })
+      }
+      return new Response(JSON.stringify({ result: "paid" }), { status: 200 })
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    const res = await paidAuthenticatedFetch(TOOL_URL, {
+      account,
+      delegateFor: holder,
+      method: "POST",
+      body: JSON.stringify({ query: "test" }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const secondHeaders = new Headers(capturedInits[1].headers)
+    expect(secondHeaders.get("X-Delegate-For")).toBe(holder)
+    const proofHeader = secondHeaders.get("X-Delegate-Proof")
+    expect(proofHeader).toBeTruthy()
+
+    const { verifyDelegationProof } = await import("../lib/delegation-proof.js")
+    const { normalizePredicateGateAudience } = await import(
+      "../lib/predicate-gate-audience.js"
+    )
+    const { xPaymentAuthorizationNonce } = await import(
+      "../lib/client/x402-payment.js"
+    )
+    const verification = await verifyDelegationProof({
+      proofHeader: proofHeader as string,
+      expectedAgent: account.address,
+      expectedHolder: holder,
+      expectedAudience: normalizePredicateGateAudience(TOOL_URL),
+      expectedPaymentNonce: xPaymentAuthorizationNonce(
+        secondHeaders.get("X-Payment") as string,
+      ),
+      chainId: 8453,
+    })
+    expect(verification.ok).toBe(true)
+  })
+
+  it("delegateFor: refuses a v2 challenge before any signature is created", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    const TOOL_URL = "https://my-tool.vercel.app/api/invoke"
+    const challenge = {
+      x402Version: 2,
+      accepts: [
+        {
+          scheme: "exact",
+          network: "eip155:8453",
+          amount: "6000",
+          payTo: baseRequirements.payTo,
+          asset: baseRequirements.asset,
+          extra: { name: "USD Coin", version: "2" },
+        },
+      ],
+      resource: { url: TOOL_URL },
+    }
+    const header = Buffer.from(JSON.stringify(challenge)).toString("base64")
+    const signingAccount = privateKeyToAccount(generatePrivateKey())
+    const signTypedDataSpy = vi.spyOn(signingAccount, "signTypedData")
+    const signMessageSpy = vi.spyOn(signingAccount, "signMessage")
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 402,
+          headers: { "PAYMENT-REQUIRED": header },
+        }),
+    )
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    await expect(
+      paidAuthenticatedFetch(TOOL_URL, {
+        account: signingAccount,
+        delegateFor: holder,
+        method: "POST",
+        body: JSON.stringify({ query: "test" }),
+      }),
+    ).rejects.toThrow(
+      "paidAuthenticatedFetch: delegation proofs require an X-Payment (x402 v1) flow",
+    )
+    // Refused before any signature: nothing was signed, nothing retried.
+    expect(signTypedDataSpy).not.toHaveBeenCalled()
+    expect(signMessageSpy).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("delegateFor: refuses an unsupported challenge network before any signature is created", async () => {
+    const holder = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984" as const
+    const { paidAuthenticatedFetch } = await import(
+      "../lib/client/paid-authenticated-fetch.js"
+    )
+
+    for (const network of ["solana", "eip155:1"]) {
+      const signingAccount = privateKeyToAccount(generatePrivateKey())
+      const signTypedDataSpy = vi.spyOn(signingAccount, "signTypedData")
+      const signMessageSpy = vi.spyOn(signingAccount, "signMessage")
+      const fetchMock = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ accepts: [{ ...baseRequirements, network }] }),
+            { status: 402 },
+          ),
+      )
+      vi.stubGlobal("fetch", fetchMock)
+
+      await expect(
+        paidAuthenticatedFetch("https://my-tool.vercel.app/api/invoke", {
+          account: signingAccount,
+          delegateFor: holder,
+        }),
+      ).rejects.toThrow(
+        `x402: network ${network} is not supported — refusing to sign`,
+      )
+      // The refusal precedes any signature: nothing was signed locally.
+      expect(signTypedDataSpy).not.toHaveBeenCalled()
+      expect(signMessageSpy).not.toHaveBeenCalled()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    }
+  })
 })

@@ -25,6 +25,20 @@ export {
   signX402Payment,
   X402PaymentError,
 } from "./lib/client/x402-payment.js"
+export type {
+  DelegationProof,
+  DelegationProofVerification,
+  SignDelegationProofParams,
+  VerifyDelegationProofParams,
+} from "./lib/delegation-proof.js"
+export {
+  createDelegateProofHeader,
+  DELEGATION_PROOF_MAX_VALID_BEFORE_SECONDS,
+  DELEGATION_PROOF_TYPES,
+  delegationProofDomain,
+  signDelegationProof,
+  verifyDelegationProof,
+} from "./lib/delegation-proof.js"
 export { ToolHandlerError } from "./lib/handler/error.js"
 export type { ToolHandlerConfig } from "./lib/handler/index.js"
 export { createToolHandler } from "./lib/handler/index.js"

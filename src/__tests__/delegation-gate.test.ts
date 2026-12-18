@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { derivePredicateGateRecipient } from "../lib/predicate-gate-audience.js"
 import type { ToolContext } from "../types.js"
+import { createDelegateProofHeaderBuilder } from "./helpers/delegation-proof.js"
 import { createXPaymentHeaderBuilder } from "./helpers/x402.js"
 
 const TEST_TOOL_ID = 42n
@@ -28,6 +29,11 @@ const mockGetToolConfig = vi.fn(async () => ({
 
 const mockReadContract = vi.fn()
 
+// Controls what address signature recovery yields: the X-Payment recovery
+// runs first, the X-Delegate-Proof recovery second. Defaults recover the
+// agent for both.
+const mockRecoverTypedDataAddress = vi.fn()
+
 vi.mock("../lib/onchain/registry.js", () => ({
   ToolRegistryClient: class {
     tryHasAccess = mockTryHasAccess
@@ -42,7 +48,8 @@ vi.mock("viem", async importOriginal => {
     createPublicClient: () => ({
       readContract: mockReadContract,
     }),
-    recoverTypedDataAddress: () => Promise.resolve(AGENT_ADDRESS),
+    recoverTypedDataAddress: (...args: unknown[]) =>
+      mockRecoverTypedDataAddress(...args),
   }
 })
 
@@ -51,6 +58,8 @@ beforeEach(() => {
   mockTryHasAccess.mockResolvedValue({ ok: true, granted: true })
   mockReadContract.mockReset()
   mockReadContract.mockResolvedValue(true)
+  mockRecoverTypedDataAddress.mockReset()
+  mockRecoverTypedDataAddress.mockResolvedValue(AGENT_ADDRESS)
 })
 
 afterEach(() => {
@@ -64,11 +73,26 @@ const makeXPaymentHeader = createXPaymentHeaderBuilder({
   to: TEST_GATE_RECIPIENT,
 })
 
-function makeRequest(headers?: Record<string, string>): Request {
+// The delegation proof binds the holder to this endpoint; recovery of its
+// (fake) signature is mocked to AGENT_ADDRESS by default.
+const makeProofHeader = createDelegateProofHeaderBuilder({
+  agent: AGENT_ADDRESS,
+  holder: HOLDER_ADDRESS,
+  audience: "https://example.com/api",
+})
+
+function makeRequest(
+  headers?: Record<string, string>,
+  withProof = true,
+): Request {
+  const delegateFor = headers?.["X-Delegate-For"]
   return new Request("https://example.com/api", {
     method: "POST",
     headers: {
       "X-Payment": makeXPaymentHeader(),
+      ...(delegateFor && withProof
+        ? { "X-Delegate-Proof": makeProofHeader() }
+        : {}),
       ...headers,
     },
   })
@@ -243,5 +267,197 @@ describe("predicateGate with delegate.xyz delegation", () => {
         address: customAddress,
       }),
     )
+  })
+
+  // ---------------------------------------------------------------------
+  // Delegation proof enforcement: a captured X-Payment header alone must
+  // not be enough to act as a holder the agent never chose.
+  // ---------------------------------------------------------------------
+
+  it("returns 401 when X-Delegate-For has no X-Delegate-Proof", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    // A captured X-Payment replayed with a substituted holder, no proof.
+    const response = await gate.check(
+      makeRequest({ "X-Delegate-For": HOLDER_ADDRESS }, false),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/requires an agent-signed X-Delegate-Proof/i)
+    // Fails before the onchain delegation check and the predicate.
+    expect(mockReadContract).not.toHaveBeenCalled()
+    expect(mockTryHasAccess).not.toHaveBeenCalled()
+    expect(ctx.callerAddress).toBeUndefined()
+  })
+
+  it("returns 401 when the delegation proof is signed by another wallet", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    // X-Payment recovery yields the agent; proof recovery yields an
+    // unrelated signer, as when an attacker forges the proof with their key.
+    mockRecoverTypedDataAddress
+      .mockResolvedValueOnce(AGENT_ADDRESS)
+      .mockResolvedValueOnce(
+        "0x9999999999999999999999999999999999999999" as `0x${string}`,
+      )
+
+    const response = await gate.check(
+      makeRequest({ "X-Delegate-For": HOLDER_ADDRESS }),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/X-Delegate-Proof signer does not match/i)
+    expect(mockReadContract).not.toHaveBeenCalled()
+    expect(mockTryHasAccess).not.toHaveBeenCalled()
+  })
+
+  it("returns 401 when the proof names a different holder than X-Delegate-For", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    const response = await gate.check(
+      makeRequest({
+        "X-Delegate-For": HOLDER_ADDRESS,
+        "X-Delegate-Proof": makeProofHeader({
+          holder: "0x3333333333333333333333333333333333333333",
+        }),
+      }),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/holder does not match X-Delegate-For/i)
+    expect(mockReadContract).not.toHaveBeenCalled()
+  })
+
+  it("returns 401 when the proof is bound to a different audience", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    const response = await gate.check(
+      makeRequest({
+        "X-Delegate-For": HOLDER_ADDRESS,
+        "X-Delegate-Proof": makeProofHeader({
+          audience: "https://evil.example.com/api",
+        }),
+      }),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/audience mismatch/i)
+    expect(mockReadContract).not.toHaveBeenCalled()
+  })
+
+  it("returns 401 when the proof is expired", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    const response = await gate.check(
+      makeRequest({
+        "X-Delegate-For": HOLDER_ADDRESS,
+        "X-Delegate-Proof": makeProofHeader({
+          validBefore: String(Math.floor(Date.now() / 1000) - 10),
+        }),
+      }),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/X-Delegate-Proof expired/i)
+    expect(mockReadContract).not.toHaveBeenCalled()
+  })
+
+  it("returns 401 when the proof validBefore is too far in the future", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    const response = await gate.check(
+      makeRequest({
+        "X-Delegate-For": HOLDER_ADDRESS,
+        "X-Delegate-Proof": makeProofHeader({
+          validBefore: String(Math.floor(Date.now() / 1000) + 7200),
+        }),
+      }),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/too far in the future/i)
+    expect(mockReadContract).not.toHaveBeenCalled()
+  })
+
+  it("returns 401 when the proof is bound to a different payment", async () => {
+    const { predicateGate } = await import(
+      "../lib/middleware/predicate-gate.js"
+    )
+    const gate = predicateGate({
+      toolId: TEST_TOOL_ID,
+      operatorAddress: TEST_OPERATOR,
+    })
+    const ctx: Partial<ToolContext> = { gates: {} }
+
+    // Same agent, holder, and endpoint, but signed for another payment.
+    const response = await gate.check(
+      makeRequest({
+        "X-Delegate-For": HOLDER_ADDRESS,
+        "X-Delegate-Proof": makeProofHeader({
+          paymentNonce: `0x${"ff".repeat(32)}`,
+        }),
+      }),
+      ctx,
+    )
+
+    expect(response?.status).toBe(401)
+    const body = await response?.json()
+    expect(body.error).toMatch(/payment nonce mismatch/i)
+    expect(mockReadContract).not.toHaveBeenCalled()
+    expect(mockTryHasAccess).not.toHaveBeenCalled()
   })
 })

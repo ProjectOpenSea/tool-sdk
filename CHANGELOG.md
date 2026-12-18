@@ -1,5 +1,12 @@
 # @opensea/tool-sdk
 
+## 0.37.0
+
+### Minor Changes
+
+- e39e625: Require delegated calls (`X-Delegate-For`) to carry an `X-Delegate-Proof`: an EIP-712 signature from the same wallet that signs `X-Payment`, binding agent, holder, endpoint audience, the X-Payment authorization's nonce, and a validity window of at most one hour. Both predicate gates verify the proof before the onchain delegation check, the access predicate, and any payment settlement, and a bare `X-Delegate-For` now fails closed with 401. This closes a replay where a captured `X-Payment` header could be reused as any holder delegated-for-all to that agent, including settling the victim agent's USDC on the paid gate. The nonce binding also means a captured proof cannot be paired with a different payment, and a gate's replay guard — keyed on the same nonce — makes the whole delegated triple single-use. Breaking for integrators that send an unsigned `X-Delegate-For`: sign proofs with the new `signDelegationProof` / `createDelegateProofHeader` exports, or upgrade to clients that pass `delegateFor`.
+- 9d952ce: Add a `delegateFor` option to `eip3009AuthenticatedFetch` and `paidAuthenticatedFetch`. On the signed retry the client attaches `X-Delegate-For` together with an `X-Delegate-Proof` signed by the same signer as `X-Payment`, so delegated calls meet the proof requirement the predicate gates now enforce. The proof always binds the URL the caller chose — a challenge advertising a different resource is refused before anything is signed — and names the accompanying payment's nonce.
+
 ## 0.36.0
 
 ### Minor Changes

@@ -1,6 +1,11 @@
 import type { WalletAdapter } from "@opensea/wallet-adapters"
 import { x402HTTPClient } from "@x402/core/client"
 import type { Account } from "viem"
+import {
+  createDelegateProofHeader,
+  signDelegationProof,
+} from "../delegation-proof.js"
+import { normalizePredicateGateAudience } from "../predicate-gate-audience.js"
 import type { CallerUsageReporterConfig } from "../usage/caller-reporter.js"
 import { reportCallerX402Usage } from "../usage/caller-reporter.js"
 import { fetchSameOrigin } from "./same-origin-fetch.js"
@@ -12,6 +17,7 @@ import {
   idempotentSigningOptions,
   rejectServerErrorAfterPayment,
   validatePaymentRequirements,
+  xPaymentAuthorizationNonce,
 } from "./x402-payment.js"
 import { toX402PaymentRequired } from "./x402-scheme.js"
 
@@ -34,6 +40,14 @@ export interface PaidAuthenticatedFetchOptions extends RequestInit {
    * predicate gate's zero-value authorization keeps a random nonce.
    */
   idempotencyKey?: string
+  /**
+   * Holder address to act for via an onchain delegate.xyz delegation. When
+   * set, each signed retry carries `X-Delegate-For` plus an agent-signed
+   * `X-Delegate-Proof` binding that holder to the challenged resource, which
+   * paid predicate gates require. The holder must have delegated to the
+   * payment signer at https://delegate.xyz.
+   */
+  delegateFor?: `0x${string}`
 }
 
 /**
@@ -62,12 +76,19 @@ export async function paidAuthenticatedFetch(
     allowedAssets,
     reportCallerUsage,
     idempotencyKey,
+    delegateFor,
     ...fetchOptions
   } = options
 
   if (!account.signMessage) {
     throw new Error(
       "account.signMessage is required — use privateKeyToAccount, createExternalSignerAccount, or createBankrAccount",
+    )
+  }
+
+  if (delegateFor !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(delegateFor)) {
+    throw new Error(
+      "paidAuthenticatedFetch: delegateFor must be a 0x-prefixed address (the holder who delegated to the signer)",
     )
   }
 
@@ -128,6 +149,30 @@ export async function paidAuthenticatedFetch(
       )
     }
 
+    // A delegation proof binds the URL the caller chose and needs the
+    // network's chainId, so an unsupported network or a challenge advertising
+    // a different resource is refused before any payment signature exists.
+    // Delegation itself needs the v1 X-Payment flow the predicate gates read.
+    if (delegateFor) {
+      const proofAudience = normalizePredicateGateAudience(current.url)
+      const advertised = delegationProofAudience(resource, raw, current.url)
+      if (normalizePredicateGateAudience(advertised) !== proofAudience) {
+        throw new Error(
+          `paidAuthenticatedFetch: refusing to sign a delegation proof — the challenge advertises ${advertised}, not the URL being called (${current.url})`,
+        )
+      }
+      if (x402Version >= 2) {
+        throw new Error(
+          "paidAuthenticatedFetch: delegation proofs require an X-Payment (x402 v1) flow",
+        )
+      }
+      if (!resolveNetwork(requirements.network)) {
+        throw new Error(
+          `x402: network ${requirements.network} is not supported — refusing to sign`,
+        )
+      }
+    }
+
     const client = createX402Client(
       paymentSigner,
       requirements.network,
@@ -150,6 +195,38 @@ export async function paidAuthenticatedFetch(
     const paymentHeaders =
       httpClient.encodePaymentSignatureHeader(paymentPayload)
 
+    const delegationHeaders: Record<string, string> = {}
+    if (delegateFor) {
+      // The gate only honors X-Delegate-For when the wallet that signed the
+      // payment also signed a proof binding this holder to the URL being
+      // called, so a captured payment header cannot be replayed with a
+      // substituted holder. The proof also names this payment's nonce, so it
+      // cannot be paired with a different payment.
+      const resolvedNetwork = resolveNetwork(requirements.network)
+      if (!resolvedNetwork) {
+        throw new Error(
+          `x402: network ${requirements.network} is not supported — refusing to sign`,
+        )
+      }
+      const xPaymentHeader = Object.entries(paymentHeaders).find(
+        ([name]) => name.toLowerCase() === "x-payment",
+      )?.[1]
+      if (!xPaymentHeader) {
+        throw new Error(
+          "paidAuthenticatedFetch: delegation proofs require an X-Payment (x402 v1) flow",
+        )
+      }
+      const proof = await signDelegationProof({
+        signer: paymentSigner,
+        holder: delegateFor,
+        audience: normalizePredicateGateAudience(current.url),
+        paymentNonce: xPaymentAuthorizationNonce(xPaymentHeader),
+        chainId: resolvedNetwork.chainId,
+      })
+      delegationHeaders["X-Delegate-For"] = delegateFor
+      delegationHeaders["X-Delegate-Proof"] = createDelegateProofHeader(proof)
+    }
+
     // Replay against the final URL the challenge came from so the signed
     // request cannot be bounced to another origin by a redirect.
     const next = await fetchSameOrigin(current.url, {
@@ -157,6 +234,7 @@ export async function paidAuthenticatedFetch(
       headers: {
         ...baseHeaders,
         ...paymentHeaders,
+        ...delegationHeaders,
       },
     })
     current = next
@@ -184,4 +262,29 @@ export async function paidAuthenticatedFetch(
   }
 
   return res
+}
+
+/**
+ * The audience a paid predicate gate's challenge advertises for the request
+ * being answered: a v2 challenge's `resource` descriptor (or its URL), a v1
+ * requirements' `resource` (paid predicate gates advertise their bound
+ * resource there), or the URL that was called. Compared against the called
+ * URL before signing, so a challenge cannot steer a proof to another
+ * endpoint.
+ */
+function delegationProofAudience(
+  resource: unknown,
+  raw: Record<string, unknown>,
+  fallbackUrl: string,
+): string {
+  if (typeof resource === "string") return resource
+  if (
+    typeof resource === "object" &&
+    resource !== null &&
+    typeof (resource as { url?: unknown }).url === "string"
+  ) {
+    return (resource as { url: string }).url
+  }
+  if (typeof raw.resource === "string") return raw.resource
+  return fallbackUrl
 }

@@ -480,6 +480,32 @@ export function idempotencyNonce(idempotencyKey: string): `0x${string}` {
   )
 }
 
+/**
+ * The EIP-3009 authorization nonce inside a base64-JSON `X-Payment` header.
+ * Delegation proofs bind to it, so a captured proof cannot be paired with a
+ * different payment, and a gate's replay guard (keyed on the same nonce)
+ * covers the whole delegated triple.
+ */
+export function xPaymentAuthorizationNonce(
+  paymentHeader: string,
+): `0x${string}` {
+  let envelope: { payload?: { authorization?: { nonce?: unknown } } }
+  try {
+    envelope = JSON.parse(
+      Buffer.from(paymentHeader, "base64").toString("utf-8"),
+    )
+  } catch {
+    throw new Error("x402: X-Payment header is not valid base64 JSON")
+  }
+  const nonce = envelope.payload?.authorization?.nonce
+  if (typeof nonce !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(nonce)) {
+    throw new Error(
+      "x402: X-Payment authorization nonce is missing or malformed",
+    )
+  }
+  return nonce as `0x${string}`
+}
+
 const KNOWN_USDC = new Set(
   [USDC_BASE_ADDRESS, USDC_BASE_SEPOLIA_ADDRESS].map(a => a.toLowerCase()),
 )
